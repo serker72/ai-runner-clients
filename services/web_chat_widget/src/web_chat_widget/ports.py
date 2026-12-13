@@ -1,0 +1,33 @@
+"""Порты сервиса ``web_chat_widget``: актуальный конфиг и клиент ``ai-runner``."""
+
+from __future__ import annotations
+
+from typing import Any, Protocol, TypeVar
+
+from ai_runner_client.schemas import RunResponse, SessionStatusResponse
+
+T_co = TypeVar("T_co", covariant=True)
+
+
+class ConfigProvider(Protocol[T_co]):
+    """Актуальный конфиг + признак ``is_active`` (реализация — ``DynamicConfigManager``)."""
+
+    @property
+    def current_config(self) -> T_co | None: ...
+
+    @property
+    def is_active(self) -> bool: ...
+
+
+class AgentRunner(Protocol):
+    """Подмножество публичного API ``ai-runner``, используемое виджетом."""
+
+    async def run_agent(
+        self,
+        agent_name: str,
+        prompt: str,
+        session_id: str,
+        client_context: dict[str, Any] | None = None,
+    ) -> RunResponse: ...
+
+    async def release_session(self, session_id: str) -> SessionStatusResponse: ...

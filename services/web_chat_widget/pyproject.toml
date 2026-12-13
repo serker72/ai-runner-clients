@@ -1,0 +1,25 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "web-chat-widget"
+version = "0.1.0"
+description = "Веб-виджет чата (Data Plane ai-runner)"
+requires-python = ">=3.13"
+dependencies = [
+    "ai-runner-client",
+    "aiogram>=3.15",
+    "fastapi>=0.115",
+    "httpx>=0.27",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "sqlalchemy[asyncio]>=2.0.36",
+    "uvicorn[standard]>=0.32",
+]
+
+[tool.uv.sources]
+ai-runner-client = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/web_chat_widget"]
