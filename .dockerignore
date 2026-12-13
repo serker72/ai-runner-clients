@@ -10,4 +10,4 @@
 .test-data
 **/.env
 docs
-tests
+# tests/ намеренно не исключается: тестовый образ (tests/Dockerfile) копирует тесты.

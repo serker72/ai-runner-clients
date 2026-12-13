@@ -2,6 +2,7 @@
 #   tg      — Telegram-бот (make up-tg)
 #   web     — веб-виджет чата (make up-web)
 #   migrate — только one-shot контейнер db_upgrade (docker compose --profile migrate run --rm db_upgrade)
+#   test    — контейнер интеграционных тестов ai-runner-clients-test (make test-integration)
 # Миграции схем применяет контейнер db_upgrade; сервисы стартуют после его
 # успешного завершения (depends_on: service_completed_successfully), поэтому
 # ai-migrate больше не вызывается из entrypoint самих сервисов.
@@ -24,8 +25,9 @@ services:
     image: ${PROJECT_NAME}-migrate:${PROJECT_ENVIRONMENT}
     profiles: ["tg", "web", "migrate"]
     restart: "no"
-    env_file:
-      - .env
+    # ENV_FILE переопределяется на .env.test в `make test-integration`,
+    # чтобы тестовый контур не подхватывал рабочие секреты loc.
+    env_file: ${ENV_FILE:-.env}
     command: ["sh", "-c", "ai-migrate tg_universal_bot upgrade head && ai-migrate web_chat_widget upgrade head"]
     logging: *default-logging
     networks:
@@ -40,10 +42,10 @@ services:
     restart: unless-stopped
     logging: *default-logging
     env_file:
-      - .env
+      - ${ENV_FILE:-.env}
       # Локальный .env сервиса создаётся из services/tg_universal_bot/.env.example;
       # его отсутствие валидируется Pydantic при старте процесса.
-      - path: services/tg_universal_bot/.env
+      - path: ${TG_ENV_FILE:-services/tg_universal_bot/.env}
         required: false
     entrypoint: ["sh", "-c", "exec python -m tg_universal_bot.main"]
     depends_on:
@@ -61,17 +63,57 @@ services:
     restart: unless-stopped
     logging: *default-logging
     env_file:
-      - .env
+      - ${ENV_FILE:-.env}
       # Секреты сервиса (SERVICE_CODE, DISPLAY_NAME, OPERATOR_TG_BOT_TOKEN)
       # берутся из services/web_chat_widget/.env по образцу .env.example.
-      - path: services/web_chat_widget/.env
+      - path: ${WEB_ENV_FILE:-services/web_chat_widget/.env}
         required: false
     # Виджет и demo.html публикуются только на loopback хоста (снаружи — reverse-proxy).
     ports:
       - "127.0.0.1:${WEB_WIDGET_PORT:-8080}:8080"
+    # healthcheck без установки curl в образ: стандартная библиотека Python.
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5
+      start_period: 20s
     depends_on:
       db_upgrade:
         condition: service_completed_successfully
+    networks:
+      - runner_mesh
+
+  # ----------------------------------------------------------------------------
+  # ai-runner-clients-test — интеграционные тесты (make test-integration).
+  # Образ собирается из tests/Dockerfile (dev-группа: pytest/pytest-asyncio);
+  # исходники монтируются :ro, поэтому образ не нужно пересобирать при правках тестов.
+  # ----------------------------------------------------------------------------
+  ai-runner-clients-test:
+    build:
+      context: .
+      dockerfile: tests/Dockerfile
+    image: ${PROJECT_NAME:-ai-runner-clients}-${PROJECT_ENVIRONMENT:-loc}-clients-test:latest
+    profiles: ["test"]
+    env_file: ${ENV_FILE:-.env}
+    environment:
+      # Внутренний адрес виджета в сети runner_mesh (для smoke-проверок).
+      WEB_WIDGET_BASE_URL: http://web-chat-widget:8080
+    working_dir: /workspace
+    volumes:
+      - ./libs:/workspace/libs:ro
+      - ./services:/workspace/services:ro
+      - ./tests:/workspace/tests:ro
+      - ./pyproject.toml:/workspace/pyproject.toml:ro
+      - ./uv.lock:/workspace/uv.lock:ro
+    depends_on:
+      db_upgrade:
+        condition: service_completed_successfully
+      web-chat-widget:
+        condition: service_healthy
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    logging: *default-logging
     networks:
       - runner_mesh
 
