@@ -20,3 +20,6 @@ env/*.env
 
 # PyCharm personal settings
 .idea/*
+
+# Локальные правила AI-ассистента
+.kodarules
