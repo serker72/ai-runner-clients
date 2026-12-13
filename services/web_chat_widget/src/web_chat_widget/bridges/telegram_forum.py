@@ -1,10 +1,11 @@
-"""Мост к операторам через супергруппу Telegram с Forum Topics."""
+"""Мост к операторам через Telegram (Forum Topics или единый чат)."""
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
 import logging
+from collections import OrderedDict
 
 from aiogram import Dispatcher, F, Router
 from aiogram.enums import ParseMode
@@ -32,14 +33,16 @@ logger = logging.getLogger(__name__)
 
 RELEASE_CALLBACK_DATA = "web:release"
 RELEASE_BUTTON_TEXT = "✅ Вернуть диалог боту"
+MSG_TARGET_PREFIX = "msg:"
+_AMBIGUOUS_TICKETS = "__ambiguous__"
 
 
 class TelegramForumBridge:
     """Служебный бот-мост (``OPERATOR_TG_BOT_TOKEN``), отдельный от ``tg_universal_bot``.
 
-    Читает ``operator_chat_id`` и ``use_forum_topics`` из актуального конфига,
-    создаёт топик и карточку тикета, пересылает сообщения в обе стороны
-    и игнорирует топики, не принадлежащие ``web_chat_widget``.
+    Поддерживает два режима работы в ``operator_chat_id``:
+    - ``use_forum_topics=True``: отдельный Forum Topic на каждое обращение;
+    - ``use_forum_topics=False``: единая лента сообщений с привязкой к карточке тикета.
     """
 
     bridge_type = "telegram"
@@ -61,6 +64,11 @@ class TelegramForumBridge:
         self._on_operator_reply = on_operator_reply
         self._on_operator_release = on_operator_release
         self._service_code = service_code
+
+        # Маппинг message_id (карточки и пересланных реплик клиента) -> "msg:<card_id>"
+        self._message_to_ticket: dict[int, str] = {}
+        # Активные тикеты режима одного чата в порядке открытия
+        self._active_single_chat_tickets: OrderedDict[str, None] = OrderedDict()
 
         self._router = Router(name="web_widget_operator_bridge")
         self._register_handlers()
@@ -103,7 +111,7 @@ class TelegramForumBridge:
     # --- OperatorBridge ---------------------------------------------------
 
     async def open_ticket(self, event: EscalationEvent) -> str | None:
-        """Создаёт топик и карточку тикета; возвращает ``str(message_thread_id)``."""
+        """Создаёт топик (если включено) и карточку тикета; возвращает внешний ID треда."""
         config = self._config
         chat_id = config.telegram_bridge.operator_chat_id if config is not None else None
         if config is None or chat_id is None:
@@ -126,61 +134,75 @@ class TelegramForumBridge:
             )
             thread_id = created.message_thread_id
 
-        keyboard: InlineKeyboardMarkup | None = None
-        if thread_id is not None:
-            # callback_data — константа: сессия определяется по message_thread_id карточки,
-            # поэтому длинный session_id не упирается в лимит Telegram в 64 байта.
-            keyboard = InlineKeyboardMarkup(
-                inline_keyboard=[[InlineKeyboardButton(text=RELEASE_BUTTON_TEXT, callback_data=RELEASE_CALLBACK_DATA)]]
-            )
-        await self._bot.send_message(
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text=RELEASE_BUTTON_TEXT, callback_data=RELEASE_CALLBACK_DATA)]]
+        )
+        sent = await self._bot.send_message(
             chat_id=chat_id,
             text=format_ticket_card(event, visitor_name=visitor_name, page_url=page_url(event)),
             message_thread_id=thread_id,
             parse_mode=ParseMode.HTML,
             reply_markup=keyboard,
         )
-        return str(thread_id) if thread_id is not None else None
+        if thread_id is not None:
+            return str(thread_id)
+
+        external_id = f"{MSG_TARGET_PREFIX}{sent.message_id}"
+        self._track_single_chat_message(sent.message_id, external_id, active=True)
+        return external_id
 
     async def forward_user_message(self, thread_id: str, text: str, sender_name: str) -> None:
-        """Пересылает сообщение посетителя сайта в тред оператора."""
+        """Пересылает сообщение посетителя сайта в тред или ветку карточки тикета."""
         config = self._config
         chat_id = config.telegram_bridge.operator_chat_id if config is not None else None
-        numeric_thread = _as_thread_id(thread_id)
-        if chat_id is None or numeric_thread is None:
+        target_kind, numeric_id = _parse_external_target(thread_id)
+        if chat_id is None or numeric_id is None:
             logger.warning(
                 "cannot forward visitor message: bridge is not configured",
                 extra={"service_code": self._service_code},
             )
             return
+
         body = format_visitor_message(text, sender_name=sender_name)
         for part in split_text(body):
-            await self._bot.send_message(
-                chat_id=chat_id,
-                text=part,
-                message_thread_id=numeric_thread,
-                parse_mode=ParseMode.HTML,
-            )
+            if target_kind == "topic":
+                await self._bot.send_message(
+                    chat_id=chat_id,
+                    text=part,
+                    message_thread_id=numeric_id,
+                    parse_mode=ParseMode.HTML,
+                )
+            else:
+                sent = await self._bot.send_message(
+                    chat_id=chat_id,
+                    text=part,
+                    reply_to_message_id=numeric_id,
+                    parse_mode=ParseMode.HTML,
+                )
+                self._track_single_chat_message(sent.message_id, thread_id, active=True)
 
     async def close_ticket(self, thread_id: str) -> None:
-        """Закрывает Forum Topic; повторное закрытие не считается ошибкой."""
+        """Закрывает Forum Topic или очищает привязку тикета в едином чате."""
         config = self._config
         chat_id = config.telegram_bridge.operator_chat_id if config is not None else None
-        numeric_thread = _as_thread_id(thread_id)
-        if chat_id is None or numeric_thread is None:
+        target_kind, numeric_id = _parse_external_target(thread_id)
+        if chat_id is None or numeric_id is None:
+            return
+        if target_kind == "message":
+            self._forget_single_chat_ticket(thread_id)
             return
         try:
             await self._bot.close_forum_topic(
                 chat_id=chat_id,
-                message_thread_id=numeric_thread,
+                message_thread_id=numeric_id,
             )
         except TelegramAPIError:
             logger.warning(
                 "cannot close forum topic",
-                extra={"service_code": self._service_code, "topic_id": numeric_thread},
+                extra={"service_code": self._service_code, "topic_id": numeric_id},
             )
 
-    # --- обработчики супергруппы ------------------------------------------
+    # --- обработчики группы -----------------------------------------------
 
     def _register_handlers(self) -> None:
         @self._router.message(F.text)
@@ -194,49 +216,85 @@ class TelegramForumBridge:
     async def _on_message(self, message: Message) -> None:
         config = self._config
         chat_id = config.telegram_bridge.operator_chat_id if config is not None else None
-        if chat_id is None or message.chat.id != chat_id or message.message_thread_id is None:
-            return  # чужой чат или сообщение вне топика
-        if not message.text:
+        if chat_id is None or message.chat.id != chat_id or not message.text:
             return
+
+        # 1. Режим Forum Topics: ищем сессию по message_thread_id
+        if message.message_thread_id is not None:
+            session = await self._repository.get_session_by_external_thread_id(
+                str(message.message_thread_id),
+                bridge_type=self.bridge_type,
+            )
+            if session is not None:
+                await self._on_operator_reply(session.session_id, message.text)
+                return
+
+        # 2. Режим единого чата: по Reply на карточку/сообщение или в единственный активный тикет
+        external_id = self._resolve_single_chat_external_id(message)
+        if external_id == _AMBIGUOUS_TICKETS:
+            with contextlib.suppress(TelegramAPIError):
+                await self._bot.send_message(
+                    chat_id=chat_id,
+                    text=(
+                        "⚠️ Открыто несколько активных обращений. "
+                        "Ответьте через «Ответить» (Reply) на карточку нужного тикета."
+                    ),
+                    reply_to_message_id=message.message_id,
+                )
+            return
+        if external_id is None:
+            logger.debug(
+                "operator message without active single-chat ticket ignored",
+                extra={"service_code": self._service_code},
+            )
+            return
+
         session = await self._repository.get_session_by_external_thread_id(
-            str(message.message_thread_id),
+            external_id,
             bridge_type=self.bridge_type,
         )
         if session is None:
-            logger.debug(
-                "operator message in foreign topic ignored",
-                extra={"service_code": self._service_code},
-            )
+            self._forget_single_chat_ticket(external_id)
             return
         await self._on_operator_reply(session.session_id, message.text)
 
     async def _on_release(self, callback: CallbackQuery) -> None:
         config = self._config
         chat_id = config.telegram_bridge.operator_chat_id if config is not None else None
-        if (
-            chat_id is None
-            or not isinstance(callback.message, Message)
-            or callback.message.chat.id != chat_id
-            or callback.message.message_thread_id is None
-        ):
+        if chat_id is None or not isinstance(callback.message, Message) or callback.message.chat.id != chat_id:
             await callback.answer()
             return
 
-        # Тред карточки однозначно определяет сессию: чужие топики и подделка payload невозможны.
-        session = await self._repository.get_session_by_external_thread_id(
-            str(callback.message.message_thread_id),
-            bridge_type=self.bridge_type,
-        )
+        session = None
+        external_id: str | None = None
+        if callback.message.message_thread_id is not None:
+            candidate = str(callback.message.message_thread_id)
+            session = await self._repository.get_session_by_external_thread_id(
+                candidate,
+                bridge_type=self.bridge_type,
+            )
+            if session is not None:
+                external_id = candidate
+
         if session is None:
+            candidate = f"{MSG_TARGET_PREFIX}{callback.message.message_id}"
+            session = await self._repository.get_session_by_external_thread_id(
+                candidate,
+                bridge_type=self.bridge_type,
+            )
+            if session is not None:
+                external_id = candidate
+
+        if session is None or external_id is None:
             logger.debug(
-                "release callback in foreign topic ignored",
+                "release callback in foreign topic or message ignored",
                 extra={"service_code": self._service_code},
             )
             await callback.answer()
             return
 
         await self._on_operator_release(session.session_id)
-        await self.close_ticket(str(callback.message.message_thread_id))
+        await self.close_ticket(external_id)
         with contextlib.suppress(TelegramAPIError):
             await self._bot.edit_message_text(
                 chat_id=chat_id,
@@ -246,13 +304,44 @@ class TelegramForumBridge:
             )
         await callback.answer("Диалог возвращён ассистенту")
 
+    def _resolve_single_chat_external_id(self, message: Message) -> str | None:
+        reply_to = message.reply_to_message
+        if reply_to is not None and getattr(reply_to, "forum_topic_created", None) is None:
+            mapped = self._message_to_ticket.get(reply_to.message_id)
+            if mapped is not None:
+                return mapped
+            return f"{MSG_TARGET_PREFIX}{reply_to.message_id}"
+
+        if len(self._active_single_chat_tickets) == 1:
+            return next(iter(self._active_single_chat_tickets))
+        if len(self._active_single_chat_tickets) > 1:
+            return _AMBIGUOUS_TICKETS
+        return None
+
+    def _track_single_chat_message(self, message_id: int, external_id: str, *, active: bool) -> None:
+        self._message_to_ticket[message_id] = external_id
+        if active:
+            self._active_single_chat_tickets[external_id] = None
+
+    def _forget_single_chat_ticket(self, external_id: str) -> None:
+        self._active_single_chat_tickets.pop(external_id, None)
+        stale_ids = [mid for mid, target in self._message_to_ticket.items() if target == external_id]
+        for mid in stale_ids:
+            self._message_to_ticket.pop(mid, None)
+
     @property
     def _config(self) -> WebWidgetConfig | None:
         return self._config_provider.current_config
 
 
-def _as_thread_id(thread_id: str) -> int | None:
+def _parse_external_target(external_id: str) -> tuple[str | None, int | None]:
+    if external_id.startswith(MSG_TARGET_PREFIX):
+        raw_id = external_id.removeprefix(MSG_TARGET_PREFIX)
+        try:
+            return "message", int(raw_id)
+        except ValueError:
+            return None, None
     try:
-        return int(thread_id)
+        return "topic", int(external_id)
     except ValueError:
-        return None
+        return None, None

@@ -406,14 +406,26 @@ def operator_message(
     thread_id: int | None = 901,
     text: str | None = "Я на связи",
     message_id: int = 501,
+    reply_to_message_id: int | None = None,
 ) -> Message:
     """Настоящий ``aiogram.types.Message`` без сети (``model_construct``)."""
+    reply_to = (
+        Message.model_construct(
+            message_id=reply_to_message_id,
+            date=NOW,
+            chat=Chat.model_construct(id=chat_id, type="supergroup"),
+            text="Карточка тикета",
+        )
+        if reply_to_message_id is not None
+        else None
+    )
     return Message.model_construct(
         message_id=message_id,
         date=NOW,
         chat=Chat.model_construct(id=chat_id, type="supergroup"),
         message_thread_id=thread_id,
         text=text,
+        reply_to_message=reply_to,
     )
 
 
@@ -925,16 +937,163 @@ async def test_bridge_open_ticket_creates_topic_card_and_release_button() -> Non
     assert button.callback_data == RELEASE_CALLBACK_DATA
 
 
-async def test_bridge_without_forum_topics_has_no_thread_and_no_button() -> None:
-    config = make_config(telegram_bridge={"operator_chat_id": OPERATOR_CHAT_ID, "use_forum_topics": False})
-    bridge, bot, _, _ = make_bridge(config=config)
+def make_single_chat_config() -> WebWidgetConfig:
+    """Конфиг единого чата: ``use_forum_topics=False``."""
+    return make_config(telegram_bridge={"operator_chat_id": OPERATOR_CHAT_ID, "use_forum_topics": False})
 
-    thread_id = await bridge.open_ticket(make_event(7))
 
-    assert thread_id is None
+async def test_bridge_without_forum_topics_sends_card_with_release_button_and_msg_id() -> None:
+    bridge, bot, _, _ = make_bridge(config=make_single_chat_config())
+
+    external_id = await bridge.open_ticket(make_event(7))
+
+    assert external_id == "msg:1001"
     assert bot.topics == []
-    assert bot.messages[0]["message_thread_id"] is None
-    assert bot.messages[0]["reply_markup"] is None
+    card = bot.messages[0]
+    assert card["chat_id"] == OPERATOR_CHAT_ID
+    assert card["message_thread_id"] is None
+    assert "#7" in card["text"]
+    button = card["reply_markup"].inline_keyboard[0][0]
+    assert button.text == RELEASE_BUTTON_TEXT
+    assert button.callback_data == RELEASE_CALLBACK_DATA
+    # Карточка привязана к активному тикету единого чата.
+    assert bridge._message_to_ticket[1001] == "msg:1001"
+    assert list(bridge._active_single_chat_tickets) == ["msg:1001"]
+
+
+async def test_bridge_single_chat_forward_user_message_replies_to_card() -> None:
+    bridge, bot, _, _ = make_bridge(config=make_single_chat_config())
+    await bridge.open_ticket(make_event(7))
+
+    await bridge.forward_user_message("msg:1001", "Где мой заказ?", "Иван")
+
+    assert len(bot.messages) == 2
+    forwarded = bot.messages[1]
+    assert forwarded["chat_id"] == OPERATOR_CHAT_ID
+    assert forwarded["reply_to_message_id"] == 1001
+    assert "message_thread_id" not in forwarded
+    assert "Иван" in forwarded["text"]
+    assert "Где мой заказ?" in forwarded["text"]
+    # Пересланная реплика клиента тоже привязывается к тикету.
+    assert bridge._message_to_ticket[1002] == "msg:1001"
+
+
+async def test_bridge_single_chat_operator_reply_to_card_reaches_session() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="msg:1001",
+        last_escalation_id=7,
+    )
+    bridge, _, replies, _ = make_bridge(config=make_single_chat_config(), repository=repository)
+    await bridge.open_ticket(make_event(7))
+
+    await bridge._on_message(operator_message(thread_id=None, reply_to_message_id=1001))
+
+    assert replies == [(SESSION_ID, "Я на связи")]
+
+
+async def test_bridge_single_chat_operator_reply_to_visitor_message_reaches_session() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="msg:1001",
+        last_escalation_id=7,
+    )
+    bridge, _, replies, _ = make_bridge(config=make_single_chat_config(), repository=repository)
+    await bridge.open_ticket(make_event(7))
+    await bridge.forward_user_message("msg:1001", "Где мой заказ?", "Иван")
+
+    # Reply на пересланную реплику клиента (message_id = 1002).
+    await bridge._on_message(operator_message(thread_id=None, reply_to_message_id=1002))
+
+    assert replies == [(SESSION_ID, "Я на связи")]
+
+
+async def test_bridge_single_chat_operator_reply_without_reply_single_ticket() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="msg:1001",
+        last_escalation_id=7,
+    )
+    bridge, _, replies, _ = make_bridge(config=make_single_chat_config(), repository=repository)
+    await bridge.open_ticket(make_event(7))
+
+    await bridge._on_message(operator_message(thread_id=None))
+
+    assert replies == [(SESSION_ID, "Я на связи")]
+
+
+async def test_bridge_single_chat_operator_reply_without_reply_multiple_tickets_sends_hint() -> None:
+    second_session_id = "web:web_test_widget:99999999-2222-3333-4444-555555555555"
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="msg:1001",
+        last_escalation_id=7,
+    )
+    repository.add_session(
+        second_session_id,
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="msg:1002",
+        last_escalation_id=8,
+    )
+    bridge, bot, replies, _ = make_bridge(config=make_single_chat_config(), repository=repository)
+    await bridge.open_ticket(make_event(7))
+    await bridge.open_ticket(make_event(8, session_id=second_session_id))
+    bot.messages.clear()
+
+    await bridge._on_message(operator_message(thread_id=None, message_id=777))
+
+    assert replies == []
+    assert len(bot.messages) == 1
+    hint = bot.messages[0]
+    assert hint["chat_id"] == OPERATOR_CHAT_ID
+    assert hint["reply_to_message_id"] == 777
+    assert "Ответить" in hint["text"]
+    assert "Reply" in hint["text"]
+
+
+async def test_bridge_single_chat_operator_reply_without_active_ticket_is_ignored() -> None:
+    bridge, bot, replies, _ = make_bridge(config=make_single_chat_config())
+
+    await bridge._on_message(operator_message(thread_id=None))
+
+    assert replies == []
+    assert bot.messages == []
+
+
+async def test_bridge_single_chat_operator_release_closes_without_forum_topic() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="msg:1001",
+        last_escalation_id=7,
+    )
+    bridge, bot, _, releases = make_bridge(config=make_single_chat_config(), repository=repository)
+    await bridge.open_ticket(make_event(7))
+    callback = FakeCallbackQuery(operator_message(thread_id=None, message_id=1001))
+
+    await bridge._on_release(callback)
+
+    assert releases == [SESSION_ID]
+    # Единый чат: топик не закрывается.
+    assert bot.closed_topics == []
+    assert len(bot.edited) == 1
+    edited_chat_id, edited_message_id, edited_text = bot.edited[0]
+    assert (edited_chat_id, edited_message_id) == (OPERATOR_CHAT_ID, 1001)
+    assert "закрыт" in edited_text
+    # Привязка карточки и активный тикет очищены.
+    assert "msg:1001" not in bridge._active_single_chat_tickets
+    assert 1001 not in bridge._message_to_ticket
+    assert callback.answers == ["Диалог возвращён ассистенту"]
 
 
 async def test_bridge_without_operator_chat_does_not_deliver() -> None:
