@@ -1,0 +1,136 @@
+"""Асинхронный HTTP-клиент публичного API ``ai-runner``."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+from typing import Any, Final
+
+import httpx
+from pydantic import BaseModel, SecretStr
+
+from ai_runner_client.schemas import (
+    ClientConfigResponse,
+    RunRequest,
+    RunResponse,
+    SessionStatusResponse,
+)
+from ai_runner_client.settings import secret_value
+
+logger = logging.getLogger(__name__)
+
+RETRYABLE_STATUS_CODES: Final[frozenset[int]] = frozenset({502, 503, 504})
+API_PREFIX: Final[str] = "/api/v1"
+
+
+class AiRunnerClient:
+    """Тонкая обёртка над ``httpx.AsyncClient`` с заголовком ``X-API-Key`` и ретраями."""
+
+    def __init__(
+        self,
+        *,
+        base_url: str,
+        api_key: SecretStr | str,
+        timeout: float = 30.0,
+        max_retries: int = 3,
+        backoff_factor: float = 0.5,
+        transport: httpx.AsyncBaseTransport | None = None,
+    ) -> None:
+        self.base_url = base_url.rstrip("/")
+        self._max_retries = max(0, max_retries)
+        self._backoff_factor = max(0.0, backoff_factor)
+        self._client = httpx.AsyncClient(
+            base_url=self.base_url,
+            headers={"X-API-Key": secret_value(api_key)},
+            timeout=timeout,
+            transport=transport,
+        )
+
+    async def __aenter__(self) -> AiRunnerClient:
+        return self
+
+    async def __aexit__(self, *exc_info: object) -> None:
+        await self.aclose()
+
+    async def aclose(self) -> None:
+        await self._client.aclose()
+
+    async def register_client(
+        self,
+        service_code: str,
+        display_name: str,
+        config_model: type[BaseModel],
+    ) -> ClientConfigResponse:
+        """Саморегистрация клиента с JSON Schema и значениями конфига по умолчанию."""
+        payload: dict[str, Any] = {
+            "service_code": service_code,
+            "display_name": display_name,
+            "config_schema": config_model.model_json_schema(),
+            "default_config": config_model().model_dump(mode="json"),
+        }
+        response = await self._request("POST", f"{API_PREFIX}/clients/register", json_body=payload)
+        return ClientConfigResponse.model_validate(response.json())
+
+    async def get_client_config(self, service_code: str) -> ClientConfigResponse:
+        """Читает актуальный конфиг клиента."""
+        response = await self._request("GET", f"{API_PREFIX}/clients/{service_code}/config")
+        return ClientConfigResponse.model_validate(response.json())
+
+    async def run_agent(
+        self,
+        agent_name: str,
+        prompt: str,
+        session_id: str,
+        client_context: dict[str, Any] | None = None,
+    ) -> RunResponse:
+        """Запускает агента в рамках сессии."""
+        payload = RunRequest(prompt=prompt, session_id=session_id, client_context=client_context)
+        response = await self._request(
+            "POST",
+            f"{API_PREFIX}/agents/{agent_name}/run",
+            json_body=payload.model_dump(mode="json"),
+        )
+        return RunResponse.model_validate(response.json())
+
+    async def release_session(self, session_id: str) -> SessionStatusResponse:
+        """Возвращает сессию от оператора к ИИ."""
+        response = await self._request("POST", f"{API_PREFIX}/sessions/{session_id}/release")
+        return SessionStatusResponse.model_validate(response.json())
+
+    async def _request(
+        self,
+        method: str,
+        path: str,
+        *,
+        json_body: dict[str, Any] | None = None,
+    ) -> httpx.Response:
+        last_error: httpx.HTTPError | None = None
+        for attempt in range(self._max_retries + 1):
+            if attempt:
+                await asyncio.sleep(self._backoff_factor * (2 ** (attempt - 1)))
+            try:
+                response = await self._client.request(method, path, json=json_body)
+            except httpx.TransportError as exc:
+                last_error = exc
+                logger.warning(
+                    "ai-runner transport error, retrying",
+                    extra={"correlation_id": None, "attempt": attempt + 1},
+                )
+                continue
+            if response.status_code in RETRYABLE_STATUS_CODES and attempt < self._max_retries:
+                logger.warning(
+                    "ai-runner transient error, retrying",
+                    extra={"attempt": attempt + 1, "status_code": response.status_code},
+                )
+                last_error = httpx.HTTPStatusError(
+                    f"transient status {response.status_code}",
+                    request=response.request,
+                    response=response,
+                )
+                continue
+            response.raise_for_status()
+            return response
+
+        if last_error is None:  # pragma: no cover - защита от неконсистентного состояния
+            raise RuntimeError(f"{method} {path} failed without a captured error")
+        raise last_error

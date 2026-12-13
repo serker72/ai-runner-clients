@@ -1,0 +1,445 @@
+# Задача: Создание репозитория `ai-runner-clients` (SDK `ai_runner_client`, параметризованный Alembic, `tg_universal_bot` и `web_chat_widget`)
+
+## Текущее состояние репозитория (выполнено вручную)
+Перед началом работы в репозитории уже сделана базовая инициализация:
+- Выполнены `uv init --python python3.13 .` и `uv venv` — корневое виртуальное окружение `.venv` на Python 3.13 уже создано и подключено в IDE.
+- Сгенерированная корневая папка `src/` удалена.
+- Корневой `pyproject.toml` уже переведён в виртуальный `uv` workspace (`requires-python = ">=3.13"`, `[tool.uv] package = false`, `[tool.uv.workspace] members = ["libs/*", "services/*"]`, базовая группа `[dependency-groups] dev`).
+
+**Правила работы с окружением для AI-ассистента:**
+- Не запускай повторно `uv init` и не создавай отдельные `.venv` внутри `libs/` или `services/`.
+- В корневой `pyproject.toml` добавляй только секции настроек (`[tool.ruff]`, `[tool.mypy]`, `[tool.pytest.ini_options]`) и при необходимости дополнительные dev-зависимости.
+- Все пакеты workspace должны использовать `requires-python = ">=3.13"`, `build-backend = "hatchling.build"` и явную ссылку `[tool.uv.sources] ai-runner-client = { workspace = true }`.
+- После создания пакетов установи всё в существующее корневое `.venv` командой `uv sync --all-packages` (файл `uv.lock` коммитится в Git, `.venv/` остаётся в `.gitignore`).
+
+---
+
+## Контекст и ключевые архитектурные решения
+`ai-runner-clients` — отдельный репозиторий клиентских сервисов (Data Plane), взаимодействующих с ядром `ai-runner` (Control Plane) строго по публичному контракту (HTTP API с `X-API-Key` + RabbitMQ), без прямого доступа к базе данных `ai-runner`.
+
+1. **Единый SDK (`libs/ai_runner_client`):** инкапсулирует базовые настройки окружения (`BaseClientEnvSettings`), структурированное JSON-логирование под Alloy/Loki, HTTP-вызовы к `ai-runner`, саморегистрацию схемы конфига (`POST /api/v1/clients/register`), hot-reload конфига через `topic`-exchange `clients.config_updated`, чтение тикетов из `topic`-exchange `support.escalations` (персональная durable-очередь `support.escalation.{service_code}`) и общую инфраструктуру работы с PostgreSQL и миграциями.
+2. **Одна БД PostgreSQL `ai_runner_clients` + изолированные схемы + единый раннер `ai-migrate`:**
+   - Каждый сервис хранит данные в своей PostgreSQL-схеме (`tg_bot`, `web_widget` и т.д.) и ведёт собственную таблицу версий `<schema>.alembic_version`.
+   - Шаблонные файлы Alembic (`env.py`, `script.py.mako`) лежат в одном экземпляре внутри `libs/ai_runner_client/src/ai_runner_client/db/template/`. В сервисах нет `alembic.ini` и `env.py` — только `models.py` и папка `migrations/` с файлами ревизий.
+   - Создание отдельной роли и базы `ai_runner_clients` в существующем PostgreSQL ядра автоматизировано идемпотентным скриптом `scripts/init_db.sh` (`make init-db`).
+3. **Двухуровневая схема `.env` + бизнес-конфиг в SQLAdmin:**
+   - Корневой `.env` хранит общую инфраструктуру (`PROJECT_NAME`, `PROJECT_ENVIRONMENT`, `AI_RUNNER_DOCKER_NETWORK`, `AI_RUNNER_BASE_URL`, `AI_RUNNER_API_KEY`, `RABBITMQ_URL`, `RABBITMQ_ESCALATION_EXCHANGE`, `DATABASE_URL`, `WEB_WIDGET_PORT`, `LOG_LEVEL`, `APP_LOG_FORMAT`).
+   - Локальный `.env` в каталоге сервиса хранит идентификацию (`SERVICE_CODE`, `DISPLAY_NAME`) и секреты конкретного сервиса (и при необходимости переопределяет инфраструктурные параметры).
+   - Бизнес- и UX-настройки описываются Pydantic-моделями, регистрируются в `ai-runner` при старте и редактируются в SQLAdmin на лету.
+4. **Интеграция с Docker-сетью и наблюдаемостью `ai-runner`:**
+   - Контейнеры подключаются к внешней сети `runner_mesh`, чьё фактическое имя задаётся через `${AI_RUNNER_DOCKER_NETWORK:-ai-runner-loc_runner_mesh}` (изоляция `loc` / `test` / `prod` стеков без правок `docker-compose.yml`).
+   - Alloy ядра обнаруживает контейнеры по сети `runner_mesh` и парсит JSON-логи; все клиентские сервисы по умолчанию пишут JSON-логи (`APP_LOG_FORMAT=json`) с полями `level`, `service_code`, `session_id`, `agent`, `escalation_id`, `correlation_id`.
+5. **Идемпотентность при доставке *at-least-once*:**
+   - Повторные доставки из RabbitMQ (и будущего Transactional Outbox в P10) не должны создавать дублирующие Forum Topics или карточки тикетов.
+   - В `clients.config_updated` дедупликация выполняется по `config_version`; в `support.escalations` оба клиентских сервиса хранят `last_escalation_id` и игнорируют повторные события с `escalation_id <= last_escalation_id`.
+6. **Поэтапная реализация:**
+   - **Этап 1:** донастройка корня workspace, `scripts/init_db.sh`, библиотека `libs/ai_runner_client` (включая `BaseClientEnvSettings`, `logging.py` и `ai-migrate`) и `services/tg_universal_bot`.
+   - **Этап 2:** `services/web_chat_widget` с расширяемым интерфейсом `OperatorBridge` (на старте — доставка в супергруппу Telegram с Forum Topics, с заделом под будущее подключение CRM без изменения схемы БД и роутов виджета).
+
+---
+
+## Шаг 1. Структура репозитория и конфигурация workspace
+Дополни корневой `pyproject.toml` конфигурациями `ruff`, `mypy`, `pytest` (`asyncio_mode = "auto"`), проверь `.gitignore` (должны присутствовать `.venv/`, `**/.env`, `env/*.env`) и разверни следующую структуру:
+
+```text
+ai-runner-clients/
+├── pyproject.toml                       # Уже создан (виртуальный workspace); добавить ruff, mypy, pytest
+├── uv.lock                              # Генерируется через uv sync --all-packages, коммитится в Git
+├── .python-version                      # 3.13 (уже создан)
+├── Makefile                             # sync, lint, test, init-db, migrate-*, up-tg, up-web, down
+├── docker-compose.yml                   # Внешняя сеть runner_mesh (AI_RUNNER_DOCKER_NETWORK), x-logging, профили tg/web
+├── .gitignore                           # Включая .venv/, **/.env, env/*.env
+├── .env.example                         # Только общая инфраструктура (PROJECT_*, AI_RUNNER_*, RABBITMQ_*, DATABASE_URL, LOG_*)
+├── scripts/
+│   └── init_db.sh                       # Идемпотентное создание роли и БД ai_runner_clients в Postgres ядра
+├── libs/
+│   └── ai_runner_client/
+│       ├── pyproject.toml               # hatchling, requires-python >=3.13, [project.scripts] ai-migrate
+│       └── src/ai_runner_client/
+│           ├── __init__.py
+│           ├── settings.py              # BaseClientEnvSettings (extra="ignore", env_file=".env")
+│           ├── logging.py               # JSON/text логирование, совместимое с Alloy -> Loki
+│           ├── schemas.py               # RunRequest, RunResponse, ClientConfigResponse, EscalationEvent
+│           ├── http_client.py           # Async-клиент (httpx) с ретраями и X-API-Key
+│           ├── config_manager.py        # Саморегистрация + кэш конфига + hot-reload (aio-pika)
+│           ├── escalation_consumer.py   # Подписчик на topic-exchange support.escalations
+│           └── db/
+│               ├── __init__.py
+│               ├── base.py              # make_schema_base(schema), NAMING_CONVENTION, create_session_factory
+│               ├── cli.py               # Консольная утилита ai-migrate <service> <cmd> (с load_dotenv)
+│               └── template/            # Единственный комплект шаблонов Alembic на весь репо
+│                   ├── env.py           # Читает target_metadata, schema, database_url из config.attributes
+│                   └── script.py.mako
+├── services/
+│   ├── tg_universal_bot/
+│   │   ├── pyproject.toml               # hatchling, [tool.uv.sources] ai-runner-client = { workspace = true }
+│   │   ├── Dockerfile                   # python:3.13-slim, context: ., uv sync --frozen --no-dev --package tg-universal-bot
+│   │   ├── .env.example                 # SERVICE_CODE, DISPLAY_NAME, TELEGRAM_BOT_TOKEN
+│   │   └── src/tg_universal_bot/
+│   │       ├── main.py                  # Точка входа, настройка логов, запуск бота и фоновых консьюмеров
+│   │       ├── env_settings.py          # Наследует BaseClientEnvSettings, env_file=(".env", "services/tg_universal_bot/.env")
+│   │       ├── bot_config.py            # Pydantic-модель TelegramBotConfig (уходит в SQLAdmin)
+│   │       ├── models.py                # Base = make_schema_base("tg_bot"), таблица user_sessions (с last_escalation_id)
+│   │       ├── repository.py            # Async CRUD-операции поверх SQLAlchemy AsyncSession
+│   │       ├── migrations/              # Только файлы ревизий схемы tg_bot
+│   │       ├── formatting.py            # Разбивка сообщений > 4096 символов, безопасный Markdown fallback
+│   │       └── handlers/
+│   │           ├── user.py              # /start, /switch, диалог с ИИ и пересылка в топик при ESCALATED
+│   │           └── operator.py          # Ответы оператора в топике + кнопка «Вернуть диалог боту»
+│   └── web_chat_widget/
+│       ├── pyproject.toml               # hatchling, [tool.uv.sources] ai-runner-client = { workspace = true }
+│       ├── Dockerfile                   # python:3.13-slim, context: ., uv sync --frozen --no-dev --package web-chat-widget
+│       ├── .env.example                 # SERVICE_CODE, DISPLAY_NAME, OPERATOR_TG_BOT_TOKEN
+│       └── src/web_chat_widget/
+│           ├── main.py                  # FastAPI app, lifespan (logging, ConfigManager, EscalationConsumer, Bridge)
+│           ├── env_settings.py          # Наследует BaseClientEnvSettings, env_file=(".env", "services/web_chat_widget/.env")
+│           ├── widget_config.py         # WebWidgetConfig (CORS, тема, тексты, секции telegram_bridge / crm_bridge)
+│           ├── models.py                # Base = make_schema_base("web_widget"), chat_sessions (с last_escalation_id) и chat_messages
+│           ├── repository.py            # Async CRUD для сессий, привязок моста и истории переписки
+│           ├── migrations/              # Только файлы ревизий схемы web_widget
+│           ├── connection_manager.py    # Реестр активных WebSocket-подключений по session_id
+│           ├── routes.py                # WS /ws/chat, GET /widget/config, GET /widget.js, GET /demo, GET /health
+│           ├── bridges/
+│           │   ├── __init__.py          # Фабрика create_operator_bridge(...)
+│           │   ├── base.py              # Protocol OperatorBridge
+│           │   └── telegram_forum.py    # Реализация моста через супергруппу Telegram с Forum Topics
+│           └── static/
+│               ├── widget.js            # Встраиваемый Vanilla JS (Shadow DOM + WebSocket + localStorage session_id)
+│               └── demo.html            # Локальная тестовая страница для проверки виджета
+└── tests/
+    └── unit/
+        ├── test_settings.py
+        ├── test_logging.py
+        ├── test_http_client.py
+        ├── test_config_manager.py
+        ├── test_escalation_consumer.py
+        ├── test_db_migrate.py
+        ├── test_tg_bot_handlers.py
+        └── test_web_widget.py
+```
+
+---
+
+## Шаг 2. Библиотека `libs/ai_runner_client`
+
+### 2.1. Базовые настройки окружения (`settings.py`)
+Реализуй `BaseClientEnvSettings(BaseSettings)` поверх `pydantic-settings`:
+- Поля общей инфраструктуры:
+  - `ai_runner_base_url: str` (`AI_RUNNER_BASE_URL`, например `http://ai-runner:8000`)
+  - `ai_runner_api_key: SecretStr` (`AI_RUNNER_API_KEY`)
+  - `rabbitmq_url: SecretStr` (`RABBITMQ_URL`)
+  - `rabbitmq_escalation_exchange: str = "support.escalations"` (`RABBITMQ_ESCALATION_EXCHANGE`)
+  - `database_url: SecretStr` (`DATABASE_URL`, например `postgresql+psycopg://clients_user:change-me@postgres:5432/ai_runner_clients`)
+  - `log_level: str = "INFO"` (`LOG_LEVEL`)
+  - `app_log_format: Literal["json", "text"] = "json"` (`APP_LOG_FORMAT`)
+- Обязательная конфигурация модели:
+  ```python
+  model_config = SettingsConfigDict(
+      env_file=".env",
+      env_file_encoding="utf-8",
+      extra="ignore",
+  )
+  ```
+- В корневом `.env.example` размести переменные общей инфраструктуры и Docker Compose:
+  `PROJECT_NAME`, `PROJECT_ENVIRONMENT`, `AI_RUNNER_DOCKER_NETWORK`, `AI_RUNNER_BASE_URL`, `AI_RUNNER_API_KEY`, `RABBITMQ_URL`, `RABBITMQ_ESCALATION_EXCHANGE`, `DATABASE_URL`, `WEB_WIDGET_PORT`, `LOG_LEVEL`, `APP_LOG_FORMAT` (плюс опциональные параметры для `scripts/init_db.sh`: `AI_RUNNER_POSTGRES_CONTAINER`, `POSTGRES_SUPERUSER`).
+
+### 2.2. Структурированное логирование (`logging.py`)
+Реализуй функцию `configure_logging(level: str = "INFO", log_format: Literal["json", "text"] = "json", service_code: str | None = None) -> None`:
+- При `log_format == "json"` форматирует каждую запись в однострочный JSON в `stdout` со стандартными полями, ожидаемыми `observ/alloy/config.alloy` в `ai-runner`:
+  - `timestamp` (ISO 8601 UTC), `level` (верхний или нижний регистр консистентно, например `"INFO"`/`"ERROR"`), `logger`, `message`;
+  - автоматическое добавление `service_code` (если задан) и произвольных контекстных полей из `extra`: `session_id`, `agent`, `escalation_id`, `correlation_id`;
+  - сериализация `exc_info` при исключениях.
+- При `log_format == "text"` выводит читаемый текстовый формат для локальной отладки.
+- Запрещено логировать значения `SecretStr`, токены ботов, `AI_RUNNER_API_KEY` и пароли из `DATABASE_URL`/`RABBITMQ_URL`.
+
+### 2.3. Схемы (`schemas.py`) и HTTP-клиент (`http_client.py`)
+Опиши Pydantic v2 модели:
+- `RunRequest`, `RunResponse` (`agent`, `output`, `session_status`, `escalated`).
+- `ClientConfigResponse` (`service_code`, `display_name`, `config`, `config_version`, `is_active`).
+- `SessionStatusResponse` (`session_id`, `status`).
+- `EscalationEvent`:
+  - `escalation_id: int`
+  - `session_id: str`
+  - `service_code: str`
+  - `agent_name: str`
+  - `urgency: str`
+  - `reason: str`
+  - `summary: str | None = None`
+  - `client_context: dict[str, Any] | None = None`
+  - `escalated_at: datetime`
+
+Реализуй `AiRunnerClient` поверх `httpx.AsyncClient` с заголовком `X-API-Key` и настраиваемыми таймаутами/ретраями (на 502/503/504 и сетевые ошибки):
+- `register_client(service_code: str, display_name: str, config_model: type[BaseModel]) -> ClientConfigResponse` -> `POST /api/v1/clients/register` с `config_schema = config_model.model_json_schema()` и `default_config = config_model().model_dump()`.
+- `get_client_config(service_code: str) -> ClientConfigResponse` -> `GET /api/v1/clients/{service_code}/config`.
+- `run_agent(agent_name: str, prompt: str, session_id: str, client_context: dict[str, Any] | None = None) -> RunResponse` -> `POST /api/v1/agents/{agent_name}/run`.
+- `release_session(session_id: str) -> SessionStatusResponse` -> `POST /api/v1/sessions/{session_id}/release`.
+
+### 2.4. Менеджер конфига и hot-reload (`config_manager.py`)
+Реализуй generic-класс `DynamicConfigManager[T: BaseModel]`:
+- При `start()`:
+  1. Вызывает `client.register_client(...)` (с экспоненциальным backoff на случай, если `ai-runner` ещё поднимается).
+  2. Валидирует `response.config` в экземпляр `T`, сохраняет `current_config: T`, `is_active: bool`, `config_version: int`.
+  3. Запускает фоновую задачу (`aio-pika`): объявляет `topic`-exchange `clients.config_updated` (`durable=True`), создаёт эксклюзивную `auto_delete=True` очередь и привязывает её с `routing_key = service_code`.
+- При получении сообщения `client.config_updated`:
+  - если `msg.config_version > self.config_version` или изменился `is_active` — запрашивает `client.get_client_config(service_code)`, валидирует новый конфиг в `T` и атомарно обновляет `current_config` и `is_active`;
+  - при ошибке валидации логирует ошибку и продолжает работу на предыдущей валидной версии конфига.
+- При `stop()`: корректно отменяет фоновую задачу и закрывает AMQP-соединение.
+
+### 2.5. Консьюмер эскалаций (`escalation_consumer.py`)
+Реализуй `EscalationConsumer` поверх `aio-pika`:
+- При старте:
+  1. Объявляй `topic`-exchange `escalation_exchange` (по умолчанию `"support.escalations"`, `durable=True`).
+  2. Объявляй персональную постоянную очередь `f"support.escalation.{service_code}"` (`durable=True`, `auto_delete=False`) с `prefetch_count=1`, чтобы тикеты сохранялись при перезапуске контейнера клиента.
+  3. Привязывай (`bind`) эту очередь к `escalation_exchange` с `routing_key = service_code`.
+- Десериализует входящий JSON в `EscalationEvent` и вызывает async-callback `on_escalation(event: EscalationEvent)`.
+- При успешной обработке делает `ack`; при ошибке в callback логирует исключение и делает `nack(requeue=True)`; битый JSON отклоняет с `nack(requeue=False)` и логированием, чтобы не зацикливать очередь.
+
+### 2.6. Общая БД-инфраструктура и параметризованный раннер Alembic (`db/`)
+1. **`db/base.py`:**
+   - Задай единый `NAMING_CONVENTION` (`ix_`, `uq_`, `ck_`, `fk_`, `pk_`).
+   - Реализуй фабрику `make_schema_base(schema: str) -> type[DeclarativeBase]`, создающую базовый класс с `MetaData(schema=schema, naming_convention=NAMING_CONVENTION)`.
+   - Реализуй хелпер `create_session_factory(database_url: str) -> tuple[AsyncEngine, async_sessionmaker[AsyncSession]]` поверх `psycopg[binary]` (URL — `postgresql+psycopg://`, как в ядре `ai-runner`).
+2. **`db/cli.py` + точка входа `ai-migrate` в `libs/ai_runner_client/pyproject.toml`:**
+   - Перед чтением `os.getenv("DATABASE_URL")` вызывай `load_dotenv(override=False)` (из `python-dotenv`), чтобы локальный запуск `uv run ai-migrate ...` автоматически подхватывал `DATABASE_URL` из корневого `.env`, а в Docker-контейнере приоритет оставался за переменными окружения процесса.
+   - Команды: `ai-migrate <service_package> [--db-url ...] <upgrade [rev] | downgrade [rev] | revision -m "..." [--no-autogenerate] | current | history>`.
+   - `build_alembic_config(package_name: str, database_url: str)`:
+     - динамически импортирует `<package_name>.models` (если модели разнесены по подмодулям, `models/__init__.py` реэкспортирует `Base` и все таблицы);
+     - читает `schema = Base.metadata.schema` (падает с понятной ошибкой, если схема не задана);
+     - вычисляет каталог ревизий `Path(models_mod.__file__).resolve().parent / "migrations"`;
+     - создаёт `alembic.config.Config()` в памяти без `.ini`-файла:
+       - `script_location = str(Path(__file__).parent / "template")`
+       - `version_locations = str(versions_dir)`
+       - `cfg.attributes["target_metadata"] = Base.metadata`
+       - `cfg.attributes["schema"] = schema`
+       - `cfg.attributes["database_url"] = database_url`
+   - При генерации ревизии вызывает `command.revision(cfg, message=..., autogenerate=..., version_path=str(versions_dir))`.
+3. **`db/template/env.py` и `db/template/script.py.mako`:**
+   - `env.py` перед запуском миграций выполняет `CREATE SCHEMA IF NOT EXISTS "<schema>"` и `connection.commit()`.
+   - Настраивает `context.configure(..., target_metadata=target_metadata, include_schemas=True, include_name=include_name, version_table_schema=schema, compare_type=True)`, где `include_name` пропускает только `name == schema` при `type_ == "schema"`.
+   - Используй `hatchling` в `libs/ai_runner_client/pyproject.toml`, чтобы `db/template/script.py.mako` гарантированно попадал в wheel внутри Docker-образов.
+
+---
+
+## Шаг 3 (Этап 1). Универсальный Telegram-бот (`services/tg_universal_bot`)
+
+### 3.1. Конфигурация окружения (`env_settings.py` и `services/tg_universal_bot/.env.example`)
+Наследуй `BaseClientEnvSettings`:
+- Локальные поля:
+  - `service_code: str` (`SERVICE_CODE`, например `tg_dental_bot`)
+  - `display_name: str` (`DISPLAY_NAME`, например `Telegram-бот стоматологии ДентаПлюс`)
+  - `telegram_bot_token: SecretStr` (`TELEGRAM_BOT_TOKEN`)
+- `model_config = SettingsConfigDict(env_file=(".env", "services/tg_universal_bot/.env"), env_file_encoding="utf-8", extra="ignore")`.
+- В `services/tg_universal_bot/.env.example` укажи `SERVICE_CODE`, `DISPLAY_NAME`, `TELEGRAM_BOT_TOKEN` (с комментарием, что любую переменную из корневого `.env` можно переопределить здесь).
+
+### 3.2. Динамический конфиг для SQLAdmin (`bot_config.py`)
+Pydantic v2 модель `TelegramBotConfig(BaseModel)` с понятными `Field(description=...)`:
+- `mode: Literal["single", "multi"] = "single"`
+- `default_agent: str = "Dental Support"`
+- `available_agents: list[AgentOption] = []` (`agent_name`, `title`, `description`)
+- `operator_chat_id: int | None = None` — ID супергруппы операторов с включёнными темами (Forum Topics).
+- `use_forum_topics: bool = True`
+- `welcome_message`, `maintenance_message`, `escalation_user_notice`, `release_user_notice`, `error_fallback_message`
+- `request_timeout_seconds: int = 60`
+
+### 3.3. Модели БД и репозиторий (`models.py`, `repository.py`)
+- `Base = make_schema_base("tg_bot")`.
+- Таблица `tg_bot.user_sessions`:
+  - `user_id`: `BigInteger`, PK.
+  - `chat_id`: `BigInteger`, nullable=False.
+  - `service_code`: `String(128)`, nullable=False, index=True.
+  - `active_agent`: `String(255)`, nullable=False.
+  - `session_id`: `String(255)`, nullable=False, unique=True, index=True.
+  - `is_escalated`: `Boolean`, nullable=False, default=False, server_default="false".
+  - `topic_id`: `BigInteger`, nullable=True, index=True.
+  - `last_escalation_id`: `BigInteger`, nullable=True, index=True (для идемпотентной обработки повторных `EscalationEvent`).
+  - `updated_at`: `DateTime(timezone=True)`, server_default=`func.now()`, onupdate=`func.now()`.
+- Репозиторий (`TgSessionRepository`): `get_or_create_session`, `get_session_by_session_id`, `set_active_agent`, `mark_escalated(session_id, topic_id, escalation_id)`, `clear_escalation(session_id)`, `get_session_by_topic_id(topic_id)`.
+- Создай стартовую миграцию в `services/tg_universal_bot/src/tg_universal_bot/migrations/`.
+
+### 3.4. Логика обработчиков (`main.py`, `handlers/user.py`, `handlers/operator.py`)
+- В `main.py` при старте вызывай `configure_logging(settings.log_level, settings.app_log_format, service_code=settings.service_code)` и передавай `session_id`, `agent`, `escalation_id` в `extra` при логировании ключевых событий.
+1. **Проверка `config_manager.is_active`:** если `False` — отвечать `config.maintenance_message` и не обращаться к `ai-runner`.
+2. **`/start` и `/switch`:**
+   - В режиме `single`: отправляет `welcome_message`.
+   - В режиме `multi`: показывает inline-клавиатуру из `available_agents`; при выборе сохраняет `active_agent` и формирует `session_id = f"tg:{service_code}:{user_id}:{agent_slug}"`.
+3. **Входящее сообщение пользователя:**
+   - Если `is_escalated == True` и задан `topic_id` — пересылает текст пользователя напрямую в топик супергруппы операторов без вызова `/run`.
+   - Иначе: отправляет `ChatAction.TYPING`, вызывает `ai_runner.run_agent(...)` с `client_context = {"channel": "telegram", "service_code": service_code, "chat_id": chat_id, "user_id": user_id, "username": username, "full_name": full_name}`.
+   - Если `response.output` не пустой — отправляет ответ через `formatting.py`.
+   - Если `response.escalated == True` — помечает `is_escalated = True` в БД.
+4. **Идемпотентная обработка `EscalationEvent` из RabbitMQ:**
+   - Прочитай сессию в БД по `event.session_id`.
+   - **Проверка дубликата до вызова Telegram API:** если `session.last_escalation_id is not None and session.last_escalation_id >= event.escalation_id` — запиши `INFO`-лог (`duplicate escalation_id ignored`) и сразу заверши обработчик (консьюмер отправит `ack`) без создания топика и без повторной отправки карточки.
+   - Если задан `config.operator_chat_id`:
+     - при `use_forum_topics=True`: если у сессии уже есть открытый `topic_id` при `is_escalated == True`, переиспользуй его; иначе создай новый топик (`bot.create_forum_topic`) вида `✈️ [TG] 🔴 #{event.escalation_id} [{event.urgency}] Иван Петров`;
+     - опубликуй карточку тикета (`Тикет #{event.escalation_id}`, `agent_name`, `urgency`, `reason`, `summary`, контакты пользователя) + inline-кнопку **`✅ Вернуть диалог боту`** (`callback_data=f"release:{session_id}"`);
+     - в одной транзакции сохрани `topic_id`, `is_escalated = True` и `last_escalation_id = event.escalation_id` в `tg_bot.user_sessions`.
+5. **Обработчики операторов (`handlers/operator.py`):**
+   - Сообщение оператора в топике, найденном в `tg_bot.user_sessions` (чужие топики игнорируются), пересылается пользователю в личный чат.
+   - Нажатие **`✅ Вернуть диалог боту`**: вызывает `ai_runner.release_session(session_id)`, снимает `is_escalated` в БД (сбрасывает `topic_id = None`, сохраняя `last_escalation_id`), закрывает топик (`bot.close_forum_topic`), обновляет карточку («Тикет закрыт») и отправляет пользователю `config.release_user_notice`.
+
+---
+
+## Шаг 4 (Этап 2). Веб-виджет чата (`services/web_chat_widget`)
+
+### 4.1. Конфигурация окружения (`env_settings.py` и `services/web_chat_widget/.env.example`)
+Наследуй `BaseClientEnvSettings`:
+- Локальные поля:
+  - `service_code: str` (`SERVICE_CODE`, например `web_dental_widget`)
+  - `display_name: str` (`DISPLAY_NAME`, например `Веб-виджет стоматологии ДентаПлюс`)
+  - `operator_tg_bot_token: SecretStr | None = None` (`OPERATOR_TG_BOT_TOKEN` — **отдельный** токен служебного бота-моста, не совпадающий с `TELEGRAM_BOT_TOKEN` у `tg_universal_bot`, чтобы оба сервиса могли без конфликта `TelegramConflictError` слушать ответы операторов в одной и той же супергруппе).
+- `model_config = SettingsConfigDict(env_file=(".env", "services/web_chat_widget/.env"), env_file_encoding="utf-8", extra="ignore")`.
+- В `services/web_chat_widget/.env.example` укажи `SERVICE_CODE`, `DISPLAY_NAME`, `OPERATOR_TG_BOT_TOKEN`.
+
+### 4.2. Динамический конфиг для SQLAdmin (`widget_config.py`)
+```python
+class TelegramBridgeConfig(BaseModel):
+    operator_chat_id: int | None = None
+    use_forum_topics: bool = True
+
+
+class CrmBridgeConfig(BaseModel):
+    webhook_url: str | None = None
+    channel_id: str | None = None
+
+
+class WebWidgetConfig(BaseModel):
+    default_agent: str = "Dental Support"
+    allowed_origins: list[str] = ["*"]
+    operator_bridge: Literal["telegram", "crm", "none"] = "telegram"
+    telegram_bridge: TelegramBridgeConfig = Field(default_factory=TelegramBridgeConfig)
+    crm_bridge: CrmBridgeConfig = Field(default_factory=CrmBridgeConfig)
+    widget_title: str = "Онлайн-консультант"
+    accent_color: str = "#2563eb"
+    welcome_message: str = "Здравствуйте! Чем я могу помочь?"
+    maintenance_message: str = "Чат временно недоступен. Попробуйте позже."
+    escalation_user_notice: str = "Подключаю оператора. Вы можете продолжать писать в этот чат."
+    release_user_notice: str = "Оператор завершил диалог. Виртуальный ассистент снова на связи!"
+    error_fallback_message: str = "Произошла временная ошибка. Попробуйте повторить сообщение."
+    request_timeout_seconds: int = 60
+```
+
+### 4.3. Модели БД и репозиторий (`models.py`, `repository.py`)
+- `Base = make_schema_base("web_widget")`.
+- Таблица `web_widget.chat_sessions` (транспортно-нейтральная схема под любой мост):
+  - `session_id`: `String(255)`, PK (формат `web:{service_code}:{uuid}`).
+  - `service_code`: `String(128)`, nullable=False, index=True.
+  - `visitor_name`: `String(255)`, nullable=True.
+  - `page_url`: `Text`, nullable=True.
+  - `is_escalated`: `Boolean`, nullable=False, default=False, server_default="false".
+  - `bridge_type`: `String(32)`, nullable=True (`"telegram"`, `"crm"`).
+  - `external_thread_id`: `String(255)`, nullable=True, index=True (для Telegram — строка `str(topic_id)`, для CRM — ID тикета/чата).
+  - `last_escalation_id`: `BigInteger`, nullable=True, index=True (для идемпотентной обработки повторных `EscalationEvent`).
+  - `created_at` / `updated_at`: `DateTime(timezone=True)`.
+- Таблица `web_widget.chat_messages`:
+  - `id`: `BigInteger`, PK, autoincrement.
+  - `session_id`: `String(255)`, FK -> `web_widget.chat_sessions.session_id` (`ON DELETE CASCADE`), index=True.
+  - `role`: `String(32)`, nullable=False (`"user"`, `"assistant"`, `"operator"`, `"system"`).
+  - `content`: `Text`, nullable=False.
+  - `created_at`: `DateTime(timezone=True)`, server_default=`func.now()`, index=True.
+- Создай стартовую миграцию в `services/web_chat_widget/src/web_chat_widget/migrations/`.
+
+### 4.4. Мосты к операторам (`bridges/` — паттерн Strategy) и идемпотентность `on_escalation`
+1. **`bridges/base.py` (`Protocol OperatorBridge`):**
+   - `async def start(self) -> None`
+   - `async def stop(self) -> None`
+   - `async def open_ticket(self, event: EscalationEvent) -> str | None` — создаёт тред/тикет и возвращает `external_thread_id`.
+   - `async def forward_user_message(self, thread_id: str, text: str, sender_name: str) -> None`
+   - `async def close_ticket(self, thread_id: str) -> None`
+   - В конструктор моста передаются async-колбэки `on_operator_reply(session_id: str, text: str)` и `on_operator_release(session_id: str)`.
+2. **`bridges/telegram_forum.py` (`TelegramForumBridge`):**
+   - Работает поверх `aiogram` с `OPERATOR_TG_BOT_TOKEN`, читает `operator_chat_id` и `use_forum_topics` из актуального `config_manager.current_config.telegram_bridge`.
+   - При `open_ticket(event)` создаёт топик вида `🌐 [Web] 🔴 #{event.escalation_id} [{event.urgency}] {visitor_name}`, отправляет карточку тикета с URL страницы, причиной, саммари и кнопкой **`✅ Вернуть диалог боту`**, возвращает `str(topic_id)`.
+   - Слушает сообщения операторов в супергруппе: ищет сессию по `external_thread_id == str(message_thread_id)` и `bridge_type == "telegram"` (чужие топики от `tg_universal_bot` игнорируются) и вызывает `on_operator_reply`.
+   - По нажатию кнопки возврата вызывает `on_operator_release`, закрывает топик и редактирует карточку.
+3. **`bridges/__init__.py` (`create_operator_bridge`):**
+   - Возвращает `TelegramForumBridge` при `operator_bridge == "telegram"` и заданном `OPERATOR_TG_BOT_TOKEN`.
+   - Для `"none"` или пока не реализованного `"crm"` возвращает `NoOpBridge` с явным предупреждением в лог (без падения сервиса), оставляя чистую точку подключения будущего `CrmWebhookBridge`.
+4. **Идемпотентный обработчик `on_escalation(event: EscalationEvent)` в `web_chat_widget`:**
+   - Проверь в БД по `event.session_id`: если `session.last_escalation_id is not None and session.last_escalation_id >= event.escalation_id` — залогируй дубликат (`INFO`) и выйди без вызова `bridge.open_ticket(...)`.
+   - Если `session.is_escalated == True` и уже задан `external_thread_id` — переиспользуй существующий тред вместо открытия второго.
+   - Иначе вызови `bridge.open_ticket(event)` и в одной транзакции сохрани `bridge_type`, `external_thread_id`, `is_escalated = True` и `last_escalation_id = event.escalation_id`.
+
+### 4.5. FastAPI маршруты, WebSocket и встроенный виджет (`main.py`, `routes.py`, `connection_manager.py`, `static/`)
+- В `main.py` при старте вызывай `configure_logging(settings.log_level, settings.app_log_format, service_code=settings.service_code)`.
+- `GET /health` — проверка готовности сервиса.
+- `GET /widget/config` — публичная часть `WebWidgetConfig` (заголовок, цвет, приветствие, `is_active`) с динамической проверкой `Origin` по `config.allowed_origins`.
+- `GET /widget.js` — встраиваемый скрипт на чистом JS (Shadow DOM для изоляции стилей от сайта, хранение `session_id` в `localStorage`, авто-переподключение WebSocket, загрузка истории сообщений при открытии).
+- `GET /demo` — локальная HTML-страница `demo.html` для проверки виджета в браузере.
+- `WS /ws/chat?session_id=...`:
+  - при подключении регистрирует сокет в `ConnectionManager` и отдаёт историю последних сообщений из `web_widget.chat_messages`;
+  - сохраняет каждое сообщение пользователя в `web_widget.chat_messages`;
+  - при `is_escalated == True` пересылает сообщение через `bridge.forward_user_message(...)`;
+  - при `ACTIVE` вызывает `ai_runner.run_agent(...)` с `client_context = {"channel": "web", "service_code": service_code, "page_url": page_url, "full_name": visitor_name}`, сохраняет ответ ассистента и отправляет его в WebSocket;
+  - в колбэке `on_operator_reply` сохраняет ответ оператора в `web_widget.chat_messages` и пушит его в активный WebSocket (если вкладка закрыта — пользователь увидит сообщение при следующем открытии из истории);
+  - в колбэке `on_operator_release` вызывает `ai_runner.release_session(session_id)`, сбрасывает `is_escalated` и `external_thread_id` (сохраняя `last_escalation_id`), сохраняет и отправляет `release_user_notice`.
+
+---
+
+## Шаг 5. Инициализация БД, Dockerfile, Docker Compose и Makefile
+
+### 5.1. Идемпотентный скрипт создания БД (`scripts/init_db.sh`)
+Создай исполняемый скрипт `scripts/init_db.sh` (`chmod +x`), который подготавливает БД `ai_runner_clients` в уже работающем PostgreSQL-контейнере ядра `ai-runner`:
+- Читает параметры из корневого `.env` и переменных окружения (без хардкода паролей в скрипте):
+  - разбирает пользователя, пароль и имя БД из `DATABASE_URL` (через однострочный Python/urllib.parse, чтобы корректно обрабатывать спецсимволы и URL-encoding);
+  - `AI_RUNNER_POSTGRES_CONTAINER` (по умолчанию `ai-runner-loc-postgres-1`, можно переопределить при вызове);
+  - `POSTGRES_SUPERUSER` (по умолчанию `postgres`, либо передаётся из окружения).
+- Выполняет через `docker exec -i "$AI_RUNNER_POSTGRES_CONTAINER" psql -v ON_ERROR_STOP=1 -U "$POSTGRES_SUPERUSER" -d postgres` идемпотентные SQL-команды (передавая значения через `psql -v` и `format('%I'/'%L', ...)` для защиты от SQL-инъекций и спецсимволов в пароле):
+  1. Создаёт роль (если отсутствует) с `LOGIN PASSWORD` и при необходимости обновляет пароль существующей роли (или оставляет существующую без ошибки).
+  2. Создаёт базу данных `ai_runner_clients` с `OWNER` = роль клиента (через `SELECT format('CREATE DATABASE %I OWNER %I', ...) WHERE NOT EXISTS (SELECT FROM pg_database WHERE datname = ...) \gexec`).
+  3. Выдаёт права `GRANT ALL PRIVILEGES ON DATABASE ...` (владелец базы в PostgreSQL 17 имеет право выполнять `CREATE SCHEMA IF NOT EXISTS "tg_bot"` / `"web_widget"` внутри `ai-migrate`).
+- В `README.md` укажи запуск `make init-db` для существующего стенда и упомяни, что при чистой инициализации нового сервера `ai_runner_clients` можно дополнительно перечислить в `POSTGRES_MULTIPLE_DATABASES` ядра `ai-runner`.
+
+### 5.2. `Dockerfile` каждого сервиса (`services/tg_universal_bot/Dockerfile` и `services/web_chat_widget/Dockerfile`)
+- Базовый образ: `python:3.13-slim`, установка `uv` (копированием из `ghcr.io/astral-sh/uv`), запуск от non-root пользователя (uid `10001`).
+- Контекст сборки — корень репозитория (`context: .`).
+- Установка зависимостей строго для одного пакета workspace, чтобы не тащить лишние библиотеки соседних сервисов:
+  - для бота: `uv sync --frozen --no-dev --package tg-universal-bot`
+  - для виджета: `uv sync --frozen --no-dev --package web-chat-widget`
+
+### 5.3. `docker-compose.yml` (в стиле мастер-файла `ai-runner`)
+- Заголовок проекта: `name: ${PROJECT_NAME:-ai-runner-clients}-${PROJECT_ENVIRONMENT:-loc}`.
+- Общая секция логирования:
+  ```yaml
+  x-logging: &default-logging
+    driver: local
+    options:
+      max-size: ${DOCKER_LOG_MAX_SIZE:-20m}
+      max-file: ${DOCKER_LOG_MAX_FILE:-5}
+  ```
+- Внешняя сеть `runner_mesh`:
+  ```yaml
+  networks:
+    runner_mesh:
+      external: true
+      name: ${AI_RUNNER_DOCKER_NETWORK:-ai-runner-loc_runner_mesh}
+  ```
+- Сервис `tg-universal-bot` (`profiles: ["tg"]`, `restart: unless-stopped`, `logging: *default-logging`, `networks: [runner_mesh]`):
+  - `env_file: [".env", "services/tg_universal_bot/.env"]`
+  - entrypoint: `ai-migrate tg_universal_bot upgrade head && python -m tg_universal_bot.main`
+- Сервис `web-chat-widget` (`profiles: ["web"]`, `restart: unless-stopped`, `logging: *default-logging`, `networks: [runner_mesh]`, порт `"127.0.0.1:${WEB_WIDGET_PORT:-8080}:8080"`):
+  - `env_file: [".env", "services/web_chat_widget/.env"]`
+  - entrypoint: `ai-migrate web_chat_widget upgrade head && uvicorn web_chat_widget.main:app --host 0.0.0.0 --port 8080`
+
+### 5.4. `Makefile` в корне репозитория
+- `make sync` (`uv sync --all-packages`)
+- `make lint` (`uv run ruff check .`, `uv run ruff format --check .`, `uv run mypy libs services`)
+- `make test` (`uv run pytest tests/unit`)
+- `make init-db` (`./scripts/init_db.sh`)
+- `make migrate-tg` / `make migrate-web` (`uv run ai-migrate ... upgrade head`)
+- `make up-tg` / `make up-web` / `make down`
+
+---
+
+## Шаг 6. Тесты и критерии приёмки
+1. **Unit-тесты (`tests/unit/`):**
+   - `test_settings.py`: сервисный `.env` перекрывает корневой `.env`, переменные окружения ОС имеют высший приоритет над обоими файлами, а посторонние ключи игнорируются (`extra="ignore"`).
+   - `test_logging.py`: JSON-форматтер выдаёт валидный JSON с полями `level`, `message`, `service_code` и проброшенными `session_id` / `agent` / `escalation_id` (совместимость с `loki.process "json"` в Alloy).
+   - `test_http_client.py`: сериализация `RunRequest` с `client_context`, парсинг `RunResponse` (`escalated=True`), вызов `/release` и `/clients/register`.
+   - `test_config_manager.py`: регистрация при старте, hot-reload при `client.config_updated`, игнорирование устаревшей `config_version`, сохранение старого конфига при невалидном обновлении.
+   - `test_escalation_consumer.py`: объявление `topic`-exchange `support.escalations`, объявление durable-очереди `support.escalation.{service_code}`, биндинг с `routing_key = service_code`, парсинг `EscalationEvent` с `escalation_id`, `ack` / `nack`.
+   - `test_db_migrate.py`: `build_alembic_config` корректно находит `Base.metadata`, имя схемы и каталог `migrations/` для пакета сервиса; `include_name` пропускает только свою схему и отфильтровывает чужие; `ai-migrate` подхватывает `DATABASE_URL` из `.env` при отсутствии переменной в ОС и не перезаписывает уже заданную переменную ОС (`override=False`).
+   - `test_tg_bot_handlers.py`: маршрутизация в `ai-runner` при `ACTIVE`, прямая пересылка в топик при `ESCALATED`, оформление карточки с `#escalation_id`, возврат диалога боту, **идемпотентность** (повторный `EscalationEvent` с тем же или меньшим `escalation_id` не вызывает `create_forum_topic` повторно и не дублирует карточку).
+   - `test_web_widget.py`: сохранение истории сообщений, пересылка в `OperatorBridge` при `ESCALATED`, игнорирование чужих топиков в `TelegramForumBridge`, работа `on_operator_reply` / `on_operator_release`, `NoOpBridge` при выборе `crm` / `none`, **идемпотентность** (повторный `EscalationEvent` с тем же `escalation_id` не вызывает `bridge.open_ticket` повторно).
+2. Проверка скрипта и конфигурации Compose: `bash -n scripts/init_db.sh` и `docker compose --profile tg --profile web config` (при наличии `.env` или переменных) проходят без ошибок.
+3. `uv sync --all-packages`, `make lint` (`ruff` + `mypy`) и `make test` проходят без ошибок в едином корневом `.venv`.
