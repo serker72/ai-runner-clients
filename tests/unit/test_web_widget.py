@@ -1,0 +1,1267 @@
+"""Unit-тесты сервиса ``web_chat_widget`` (без сети, БД, RabbitMQ и Telegram API).
+
+Покрытие:
+  * каскад ``.env`` -> ``services/web_chat_widget/.env`` -> окружение ОС и валидация
+    ``WebWidgetConfig`` (``telegram_bridge``, ``crm_bridge``, ``allowed_origins``);
+  * HTTP-маршруты ``/health``, ``/widget/config``, ``/widget.js``, ``/demo`` и CORS;
+  * ``WS /ws/chat``: история, сохранение сообщений, вызов ``ai_runner.run_agent``,
+    ``maintenance_message`` при ``is_active = False`` и пересылка оператору при эскалации;
+  * ``TelegramForumBridge`` (чужие чаты/топики) и ``create_operator_bridge``;
+  * колбэки ``on_operator_reply`` / ``on_operator_release``;
+  * идемпотентность ``EscalationHandler.on_escalation``.
+"""
+
+from __future__ import annotations
+
+import json
+from collections.abc import Iterator
+from dataclasses import replace
+from datetime import UTC, datetime
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import httpx
+import pytest
+from aiogram.types import Chat, Message
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from pydantic import SecretStr, ValidationError
+from starlette.websockets import WebSocketDisconnect, WebSocketState
+
+from ai_runner_client.schemas import EscalationEvent, RunResponse, SessionStatusResponse
+from web_chat_widget.bridges import NoOpBridge, TelegramForumBridge, create_operator_bridge
+from web_chat_widget.bridges.telegram_forum import RELEASE_BUTTON_TEXT, RELEASE_CALLBACK_DATA
+from web_chat_widget.connection_manager import ConnectionManager
+from web_chat_widget.env_settings import WebWidgetEnvSettings
+from web_chat_widget.escalation_handler import EscalationHandler
+from web_chat_widget.repository import MessageSnapshot, SessionSnapshot
+from web_chat_widget.routes import OperatorCallbacks, WidgetServices, chat, router
+from web_chat_widget.widget_config import WebWidgetConfig
+
+SERVICE_CODE = "web_test_widget"
+SESSION_ID = "web:web_test_widget:11111111-2222-3333-4444-555555555555"
+OPERATOR_CHAT_ID = -1001234567890
+BOT_TOKEN = "7000000001:AAHfake-token-for-unit-tests-000"
+ALLOWED_ORIGIN = "https://shop.example"
+NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+
+
+# --- Фейки инфраструктуры -------------------------------------------------
+
+
+class FakeConfigManager:
+    """Заменяет ``DynamicConfigManager``: конфиг, ``is_active`` и версия из теста."""
+
+    def __init__(
+        self,
+        config: WebWidgetConfig | None = None,
+        *,
+        is_active: bool = True,
+        config_version: int = 3,
+    ) -> None:
+        self.current_config = config if config is not None else WebWidgetConfig()
+        self.is_active = is_active
+        self.config_version = config_version
+
+
+class FakeChatRepository:
+    """In-memory копия схемы ``web_widget`` с семантикой ``last_escalation_id``."""
+
+    def __init__(self) -> None:
+        self.sessions: dict[str, SessionSnapshot] = {}
+        self.messages: list[MessageSnapshot] = []
+        self.mark_calls: list[tuple[str, str | None, str | None, int]] = []
+        self.release_calls: list[str] = []
+        self._next_id = 100
+
+    def add_session(self, session_id: str = SESSION_ID, **overrides: Any) -> SessionSnapshot:
+        payload: dict[str, Any] = {
+            "session_id": session_id,
+            "service_code": SERVICE_CODE,
+            "visitor_name": "Иван Петров",
+            "page_url": "https://shop.example/cart",
+            "is_escalated": False,
+            "bridge_type": None,
+            "external_thread_id": None,
+            "last_escalation_id": None,
+        }
+        payload.update(overrides)
+        snapshot = SessionSnapshot(**payload)
+        self.sessions[session_id] = snapshot
+        return snapshot
+
+    async def get_or_create_session(
+        self,
+        session_id: str,
+        *,
+        service_code: str,
+        visitor_name: str | None = None,
+        page_url: str | None = None,
+    ) -> SessionSnapshot:
+        existing = self.sessions.get(session_id)
+        if existing is None:
+            return self.add_session(
+                session_id,
+                service_code=service_code,
+                visitor_name=visitor_name,
+                page_url=page_url,
+            )
+        updated = replace(
+            existing,
+            visitor_name=visitor_name or existing.visitor_name,
+            page_url=page_url or existing.page_url,
+        )
+        self.sessions[session_id] = updated
+        return updated
+
+    async def get_session(self, session_id: str) -> SessionSnapshot | None:
+        return self.sessions.get(session_id)
+
+    async def get_session_by_external_thread_id(
+        self,
+        thread_id: str,
+        *,
+        bridge_type: str = "telegram",
+    ) -> SessionSnapshot | None:
+        return next(
+            (
+                row
+                for row in self.sessions.values()
+                if row.external_thread_id == thread_id and row.bridge_type == bridge_type
+            ),
+            None,
+        )
+
+    async def add_message(self, session_id: str, *, role: str, content: str) -> MessageSnapshot:
+        self._require(session_id)
+        self._next_id += 1
+        message = MessageSnapshot(
+            id=self._next_id,
+            session_id=session_id,
+            role=role,
+            content=content,
+            created_at=NOW,
+        )
+        self.messages.append(message)
+        return message
+
+    async def get_history(self, session_id: str, *, limit: int = 50) -> list[MessageSnapshot]:
+        rows = [message for message in self.messages if message.session_id == session_id]
+        return rows[-limit:]
+
+    async def set_escalated(self, session_id: str, *, is_escalated: bool) -> None:
+        self._replace(session_id, is_escalated=is_escalated)
+
+    async def mark_escalated(
+        self,
+        session_id: str,
+        *,
+        bridge_type: str | None,
+        external_thread_id: str | None,
+        escalation_id: int,
+    ) -> None:
+        self.mark_calls.append((session_id, bridge_type, external_thread_id, escalation_id))
+        row = self._require(session_id)
+        last = row.last_escalation_id
+        self._replace(
+            session_id,
+            is_escalated=True,
+            bridge_type=bridge_type,
+            external_thread_id=external_thread_id,
+            last_escalation_id=escalation_id if last is None or escalation_id >= last else last,
+        )
+
+    async def release(self, session_id: str) -> None:
+        self.release_calls.append(session_id)
+        self._replace(session_id, is_escalated=False, external_thread_id=None)
+
+    def roles(self, session_id: str = SESSION_ID) -> list[str]:
+        return [message.role for message in self.messages if message.session_id == session_id]
+
+    def contents(self, session_id: str = SESSION_ID) -> list[str]:
+        return [message.content for message in self.messages if message.session_id == session_id]
+
+    def _require(self, session_id: str) -> SessionSnapshot:
+        row = self.sessions.get(session_id)
+        if row is None:
+            raise LookupError(f"session {session_id!r} is not found")
+        return row
+
+    def _replace(self, session_id: str, **changes: Any) -> None:
+        self.sessions[session_id] = replace(self._require(session_id), **changes)
+
+
+class FakeAgentRunner:
+    """Фейк ``AiRunnerClient``: пишет вызовы и возвращает заготовленный ответ."""
+
+    def __init__(self, response: RunResponse | None = None) -> None:
+        self.response = response or RunResponse(
+            agent="Dental Support",
+            output="Ответ ассистента",
+            session_status="active",
+        )
+        self.run_calls: list[dict[str, Any]] = []
+        self.release_calls: list[str] = []
+        self.raise_on_run: httpx.HTTPError | None = None
+        self.raise_on_release: httpx.HTTPError | None = None
+
+    async def run_agent(
+        self,
+        agent_name: str,
+        prompt: str,
+        session_id: str,
+        client_context: dict[str, Any] | None = None,
+    ) -> RunResponse:
+        if self.raise_on_run is not None:
+            raise self.raise_on_run
+        self.run_calls.append(
+            {
+                "agent_name": agent_name,
+                "prompt": prompt,
+                "session_id": session_id,
+                "client_context": client_context,
+            }
+        )
+        return self.response
+
+    async def release_session(self, session_id: str) -> SessionStatusResponse:
+        if self.raise_on_release is not None:
+            raise self.raise_on_release
+        self.release_calls.append(session_id)
+        return SessionStatusResponse(session_id=session_id, status="released")
+
+
+class FakeOperatorBridge:
+    """Фейк ``OperatorBridge``: фиксирует открытие тикетов и пересылку сообщений."""
+
+    bridge_type = "telegram"
+
+    def __init__(self, thread_ids: list[str | None] | None = None) -> None:
+        self.thread_ids = list(thread_ids or [])
+        self.opened: list[EscalationEvent] = []
+        self.forwarded: list[tuple[str, str, str]] = []
+        self.closed: list[str] = []
+        self.started = 0
+        self.stopped = 0
+
+    async def start(self) -> None:
+        self.started += 1
+
+    async def stop(self) -> None:
+        self.stopped += 1
+
+    async def open_ticket(self, event: EscalationEvent) -> str | None:
+        self.opened.append(event)
+        return self.thread_ids.pop(0) if self.thread_ids else "901"
+
+    async def forward_user_message(self, thread_id: str, text: str, sender_name: str) -> None:
+        self.forwarded.append((thread_id, text, sender_name))
+
+    async def close_ticket(self, thread_id: str) -> None:
+        self.closed.append(thread_id)
+
+
+class FakeWebSocket:
+    """Минимальный двойник ``starlette.WebSocket`` для прямого вызова ``chat``."""
+
+    def __init__(
+        self,
+        *,
+        services: WidgetServices,
+        headers: dict[str, str] | None = None,
+        query_params: dict[str, str] | None = None,
+        incoming: list[Any] | None = None,
+    ) -> None:
+        self.app = SimpleNamespace(state=SimpleNamespace(services=services))
+        self.headers = headers or {}
+        self.query_params = query_params or {}
+        self.incoming = list(incoming or [])
+        self.sent: list[dict[str, Any]] = []
+        self.accepted = False
+        self.closed: list[int] = []
+        self.client_state = WebSocketState.CONNECTING
+
+    async def accept(self) -> None:
+        self.accepted = True
+        self.client_state = WebSocketState.CONNECTED
+
+    async def receive_json(self) -> Any:
+        if not self.incoming:
+            raise WebSocketDisconnect(1000)
+        frame = self.incoming.pop(0)
+        if frame == "invalid-json":
+            raise json.JSONDecodeError("Expecting value", "invalid-json", 0)
+        return frame
+
+    async def send_json(self, payload: dict[str, Any]) -> None:
+        if self.client_state is not WebSocketState.CONNECTED:
+            raise RuntimeError("websocket is not connected")
+        self.sent.append(payload)
+
+    async def close(self, code: int = 1000) -> None:
+        self.closed.append(code)
+        self.client_state = WebSocketState.DISCONNECTED
+
+    def payloads(self, payload_type: str) -> list[dict[str, Any]]:
+        return [item for item in self.sent if item.get("type") == payload_type]
+
+
+class FakeBot:
+    """Двойник ``aiogram.Bot``: вместо сети записывает вызовы Telegram Bot API."""
+
+    def __init__(self) -> None:
+        self.topics: list[tuple[int, str]] = []
+        self.messages: list[dict[str, Any]] = []
+        self.closed_topics: list[tuple[int, int]] = []
+        self.edited: list[tuple[int, int, str]] = []
+        self._next_thread = 900
+
+    async def create_forum_topic(self, *, chat_id: int, name: str) -> Any:
+        self.topics.append((chat_id, name))
+        self._next_thread += 1
+        return SimpleNamespace(message_thread_id=self._next_thread)
+
+    async def send_message(self, **kwargs: Any) -> Any:
+        self.messages.append(kwargs)
+        return SimpleNamespace(message_id=1000 + len(self.messages))
+
+    async def close_forum_topic(self, *, chat_id: int, message_thread_id: int) -> None:
+        self.closed_topics.append((chat_id, message_thread_id))
+
+    async def edit_message_text(self, *, chat_id: int, message_id: int, text: str, **kwargs: Any) -> None:
+        self.edited.append((chat_id, message_id, text))
+
+
+class FakeCallbackQuery:
+    """Двойник ``aiogram.types.CallbackQuery`` для кнопки возврата диалога."""
+
+    def __init__(self, message: Any) -> None:
+        self.message = message
+        self.answers: list[str] = []
+
+    async def answer(self, text: str | None = None, **kwargs: Any) -> None:
+        if text is not None:
+            self.answers.append(text)
+
+
+# --- Обвязка тестов -------------------------------------------------------
+
+
+def make_config(**overrides: Any) -> WebWidgetConfig:
+    payload: dict[str, Any] = {"allowed_origins": [ALLOWED_ORIGIN]}
+    payload.update(overrides)
+    return WebWidgetConfig(**payload)
+
+
+def make_services(
+    *,
+    config: WebWidgetConfig | None = None,
+    is_active: bool = True,
+    repository: FakeChatRepository | None = None,
+    ai_runner: FakeAgentRunner | None = None,
+    bridge: FakeOperatorBridge | None = None,
+    connections: ConnectionManager | None = None,
+    config_version: int = 3,
+) -> WidgetServices:
+    return WidgetServices(
+        config=FakeConfigManager(config, is_active=is_active, config_version=config_version),
+        repository=repository or FakeChatRepository(),  # type: ignore[arg-type]
+        ai_runner=ai_runner or FakeAgentRunner(),  # type: ignore[arg-type]
+        bridge=bridge or FakeOperatorBridge(),  # type: ignore[arg-type]
+        connections=connections or ConnectionManager(),
+        service_code=SERVICE_CODE,
+    )
+
+
+def make_app(services: WidgetServices) -> FastAPI:
+    """Приложение без ``lifespan``: зависимости подставляются из фейков."""
+    application = FastAPI()
+    application.include_router(router)
+    application.state.services = services
+    return application
+
+
+def make_event(escalation_id: int = 7, session_id: str = SESSION_ID) -> EscalationEvent:
+    return EscalationEvent(
+        escalation_id=escalation_id,
+        session_id=session_id,
+        service_code=SERVICE_CODE,
+        agent_name="Dental Support",
+        urgency="high",
+        reason="Нужен живой оператор",
+        summary="Посетитель хочет изменить заказ",
+        client_context={
+            "channel": "web",
+            "full_name": "Иван Петров",
+            "page_url": "https://shop.example/cart",
+        },
+        escalated_at=NOW,
+    )
+
+
+def operator_message(
+    *,
+    chat_id: int = OPERATOR_CHAT_ID,
+    thread_id: int | None = 901,
+    text: str | None = "Я на связи",
+    message_id: int = 501,
+) -> Message:
+    """Настоящий ``aiogram.types.Message`` без сети (``model_construct``)."""
+    return Message.model_construct(
+        message_id=message_id,
+        date=NOW,
+        chat=Chat.model_construct(id=chat_id, type="supergroup"),
+        message_thread_id=thread_id,
+        text=text,
+    )
+
+
+async def noop_reply(session_id: str, text: str) -> None:
+    """Колбэк-заглушка ответа оператора для фабрики мостов."""
+
+
+async def noop_release(session_id: str) -> None:
+    """Колбэк-заглушка возврата диалога для фабрики мостов."""
+
+
+def make_bridge(
+    *,
+    config: WebWidgetConfig | None = None,
+    repository: FakeChatRepository | None = None,
+) -> tuple[TelegramForumBridge, FakeBot, list[tuple[str, str]], list[str]]:
+    """Собирает мост с подменённым ``Bot`` и записывающими колбэками."""
+    replies: list[tuple[str, str]] = []
+    releases: list[str] = []
+
+    async def record_reply(session_id: str, text: str) -> None:
+        replies.append((session_id, text))
+
+    async def record_release(session_id: str) -> None:
+        releases.append(session_id)
+
+    bridge = TelegramForumBridge(
+        token=BOT_TOKEN,
+        config_provider=FakeConfigManager(
+            config or make_config(telegram_bridge={"operator_chat_id": OPERATOR_CHAT_ID})
+        ),
+        repository=repository or FakeChatRepository(),  # type: ignore[arg-type]
+        on_operator_reply=record_reply,
+        on_operator_release=record_release,
+        service_code=SERVICE_CODE,
+    )
+    bot = FakeBot()
+    bridge._bot = bot  # type: ignore[assignment]
+    return bridge, bot, replies, releases
+
+
+# --- Конфигурация и окружение --------------------------------------------
+
+ENV_VARS = (
+    "AI_RUNNER_BASE_URL",
+    "AI_RUNNER_API_KEY",
+    "RABBITMQ_URL",
+    "RABBITMQ_ESCALATION_EXCHANGE",
+    "DATABASE_URL",
+    "LOG_LEVEL",
+    "APP_LOG_FORMAT",
+    "SERVICE_CODE",
+    "DISPLAY_NAME",
+    "OPERATOR_TG_BOT_TOKEN",
+)
+
+
+@pytest.fixture
+def project_dir(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
+    """Рабочий каталог с корневым и сервисным ``.env`` и чистым окружением ОС."""
+    for name in ENV_VARS:
+        monkeypatch.delenv(name, raising=False)
+    (tmp_path / "services" / "web_chat_widget").mkdir(parents=True)
+    monkeypatch.chdir(tmp_path)
+    yield tmp_path
+
+
+def _write_root_env(project_dir: Path, *, log_level: str = "WARNING") -> None:
+    (project_dir / ".env").write_text(
+        "\n".join(
+            [
+                "AI_RUNNER_BASE_URL=http://ai-runner:8000",
+                "AI_RUNNER_API_KEY=root-api-key",
+                "RABBITMQ_URL=amqp://root-user:root-pass@rabbitmq:5672/",
+                "RABBITMQ_ESCALATION_EXCHANGE=support.escalations",
+                "DATABASE_URL=postgresql+psycopg://root/db",
+                f"LOG_LEVEL={log_level}",
+                "UNRELATED_INFRA_FLAG=1",
+            ]
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+
+def _write_service_env(project_dir: Path, *, token: str | None = "123:service-token") -> None:
+    lines = [
+        "SERVICE_CODE=web_widget_test",
+        "DISPLAY_NAME=Web widget (test)",
+        "LOG_LEVEL=DEBUG",
+        "WEB_WIDGET_PORT=8080",
+    ]
+    if token is not None:
+        lines.append(f"OPERATOR_TG_BOT_TOKEN={token}")
+    (project_dir / "services" / "web_chat_widget" / ".env").write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def test_env_cascade_service_env_overrides_root(project_dir: Path) -> None:
+    _write_root_env(project_dir)
+    _write_service_env(project_dir)
+
+    settings = WebWidgetEnvSettings()
+
+    assert settings.service_code == "web_widget_test"
+    assert settings.display_name == "Web widget (test)"
+    # Сервисный .env перекрывает корневой.
+    assert settings.log_level == "DEBUG"
+    assert settings.ai_runner_base_url == "http://ai-runner:8000"
+    assert settings.app_log_format == "json"
+    # Токен моста — SecretStr и не попадает в repr.
+    assert isinstance(settings.operator_tg_bot_token, SecretStr)
+    assert settings.operator_tg_bot_token.get_secret_value() == "123:service-token"
+    assert "service-token" not in repr(settings)
+    # Посторонние ключи обоих файлов игнорируются (extra="ignore").
+    assert not hasattr(settings, "UNRELATED_INFRA_FLAG")
+    assert not hasattr(settings, "WEB_WIDGET_PORT")
+
+
+def test_env_cascade_os_variables_have_highest_priority(
+    project_dir: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _write_root_env(project_dir)
+    _write_service_env(project_dir)
+    monkeypatch.setenv("LOG_LEVEL", "ERROR")
+    monkeypatch.setenv("OPERATOR_TG_BOT_TOKEN", "999:os-token")
+
+    settings = WebWidgetEnvSettings()
+
+    assert settings.log_level == "ERROR"
+    assert settings.operator_tg_bot_token is not None
+    assert settings.operator_tg_bot_token.get_secret_value() == "999:os-token"
+
+
+def test_env_operator_token_is_optional(project_dir: Path) -> None:
+    _write_root_env(project_dir)
+    _write_service_env(project_dir, token=None)
+
+    settings = WebWidgetEnvSettings()
+
+    assert settings.operator_tg_bot_token is None
+
+
+def test_env_missing_required_fields_raise(project_dir: Path) -> None:
+    _write_root_env(project_dir)
+
+    with pytest.raises(ValidationError):
+        WebWidgetEnvSettings()
+
+
+def test_widget_config_defaults() -> None:
+    config = WebWidgetConfig()
+
+    assert config.default_agent == "Dental Support"
+    assert config.allowed_origins == ["*"]
+    assert config.operator_bridge == "telegram"
+    assert config.telegram_bridge.operator_chat_id is None
+    assert config.telegram_bridge.use_forum_topics is True
+    assert config.crm_bridge.webhook_url is None
+    assert config.request_timeout_seconds == 60
+
+
+def test_widget_config_parses_sections_and_origins() -> None:
+    config = WebWidgetConfig(
+        allowed_origins=[ALLOWED_ORIGIN, "https://www.shop.example"],
+        telegram_bridge={"operator_chat_id": OPERATOR_CHAT_ID, "use_forum_topics": False},
+        crm_bridge={"webhook_url": "https://crm.example/hooks", "channel_id": "queue-1"},
+        operator_bridge="crm",
+        unknown_section={"ignored": True},
+    )
+
+    assert config.allowed_origins == [ALLOWED_ORIGIN, "https://www.shop.example"]
+    assert config.telegram_bridge.operator_chat_id == OPERATOR_CHAT_ID
+    assert config.telegram_bridge.use_forum_topics is False
+    assert config.crm_bridge.webhook_url == "https://crm.example/hooks"
+    assert config.crm_bridge.channel_id == "queue-1"
+    assert config.operator_bridge == "crm"
+    assert not hasattr(config, "unknown_section")
+
+
+def test_widget_config_rejects_unknown_operator_bridge() -> None:
+    with pytest.raises(ValidationError):
+        WebWidgetConfig(operator_bridge="slack")
+
+
+# --- HTTP-маршруты и CORS -------------------------------------------------
+
+
+def test_health_reports_config_and_connections() -> None:
+    services = make_services(config=make_config(), config_version=5)
+    with TestClient(make_app(services)) as client:
+        response = client.get("/health")
+
+    assert response.status_code == 200
+    assert response.json() == {
+        "status": "ok",
+        "service_code": SERVICE_CODE,
+        "is_active": True,
+        "config_version": 5,
+        "active_sessions": 0,
+    }
+
+
+def test_widget_config_allows_known_origin_and_sets_cors() -> None:
+    services = make_services(config=make_config(widget_title="Поддержка", accent_color="#ff0000"))
+    with TestClient(make_app(services)) as client:
+        response = client.get("/widget/config", headers={"origin": ALLOWED_ORIGIN})
+
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["widget_title"] == "Поддержка"
+    assert payload["accent_color"] == "#ff0000"
+    assert payload["is_active"] is True
+    assert payload["maintenance_message"] == WebWidgetConfig().maintenance_message
+    assert payload["release_user_notice"] == WebWidgetConfig().release_user_notice
+    assert response.headers["access-control-allow-origin"] == ALLOWED_ORIGIN
+    assert response.headers["vary"] == "Origin"
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_widget_config_rejects_disallowed_origin() -> None:
+    services = make_services(config=make_config())
+    with TestClient(make_app(services)) as client:
+        response = client.get("/widget/config", headers={"origin": "https://evil.example"})
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "origin is not allowed"}
+
+
+def test_widget_config_wildcard_allows_any_origin() -> None:
+    services = make_services(config=WebWidgetConfig())
+    with TestClient(make_app(services)) as client:
+        response = client.get("/widget/config", headers={"origin": "https://any.example"})
+
+    assert response.status_code == 200
+    assert response.headers["access-control-allow-origin"] == "https://any.example"
+
+
+def test_widget_script_is_served_with_cache_and_cors_headers() -> None:
+    services = make_services(config=make_config())
+    with TestClient(make_app(services)) as client:
+        response = client.get("/widget.js", headers={"origin": ALLOWED_ORIGIN})
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/javascript")
+    assert response.headers["cache-control"] == "no-store"
+    assert response.headers["access-control-allow-origin"] == ALLOWED_ORIGIN
+    assert "attachShadow" in response.text
+    assert "ai_runner_widget_session_id" in response.text
+
+
+def test_widget_script_rejects_disallowed_origin() -> None:
+    services = make_services(config=make_config())
+    with TestClient(make_app(services)) as client:
+        response = client.get("/widget.js", headers={"origin": "https://evil.example"})
+
+    assert response.status_code == 403
+
+
+def test_demo_page_is_served() -> None:
+    services = make_services(config=make_config())
+    with TestClient(make_app(services)) as client:
+        response = client.get("/demo")
+
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("text/html")
+    assert "<html" in response.text.lower()
+
+
+# --- WebSocket: история, ACTIVE, maintenance, эскалация -------------------
+
+
+async def test_websocket_sends_history_on_connect() -> None:
+    repository = FakeChatRepository()
+    repository.add_session()
+    repository.messages.append(
+        MessageSnapshot(id=1, session_id=SESSION_ID, role="user", content="Здравствуйте", created_at=NOW)
+    )
+    repository.messages.append(
+        MessageSnapshot(id=2, session_id=SESSION_ID, role="assistant", content="Добрый день", created_at=NOW)
+    )
+    services = make_services(repository=repository)
+    socket = FakeWebSocket(services=services, query_params={"session_id": SESSION_ID})
+
+    await chat(socket, session_id=SESSION_ID)
+
+    history = socket.payloads("history")
+    assert len(history) == 1
+    assert history[0]["session_id"] == SESSION_ID
+    assert history[0]["is_escalated"] is False
+    assert [message["role"] for message in history[0]["messages"]] == ["user", "assistant"]
+    assert [message["content"] for message in history[0]["messages"]] == ["Здравствуйте", "Добрый день"]
+    assert history[0]["messages"][0]["created_at"] == NOW.isoformat()
+    # Нормальное завершение по WebSocketDisconnect: сокет снят с реестра.
+    assert services.connections.has_connections(SESSION_ID) is False
+    assert socket.closed == []
+
+
+async def test_websocket_active_dialog_calls_agent_and_stores_messages() -> None:
+    repository = FakeChatRepository()
+    repository.add_session()
+    ai_runner = FakeAgentRunner(RunResponse(agent="Dental Support", output="Ваш заказ в пути", session_status="active"))
+    services = make_services(
+        config=make_config(default_agent="Dental Support"),
+        repository=repository,
+        ai_runner=ai_runner,
+    )
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID, "visitor_name": "Иван Петров"},
+        incoming=[{"type": "message", "text": "  Где мой заказ?  "}],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert ai_runner.run_calls == [
+        {
+            "agent_name": "Dental Support",
+            "prompt": "Где мой заказ?",
+            "session_id": SESSION_ID,
+            "client_context": {
+                "channel": "web",
+                "service_code": SERVICE_CODE,
+                "page_url": "https://shop.example/cart",
+                "full_name": "Иван Петров",
+            },
+        }
+    ]
+    assert repository.roles() == ["user", "assistant"]
+    assert repository.contents() == ["Где мой заказ?", "Ваш заказ в пути"]
+    echoed = socket.payloads("message")
+    assert [(item["role"], item["content"]) for item in echoed] == [
+        ("user", "Где мой заказ?"),
+        ("assistant", "Ваш заказ в пути"),
+    ]
+
+
+async def test_websocket_inactive_config_answers_maintenance_without_agent() -> None:
+    repository = FakeChatRepository()
+    repository.add_session()
+    ai_runner = FakeAgentRunner()
+    services = make_services(
+        config=make_config(maintenance_message="Чат на профилактике"),
+        is_active=False,
+        repository=repository,
+        ai_runner=ai_runner,
+    )
+    socket = FakeWebSocket(
+        services=services,
+        query_params={"session_id": SESSION_ID},
+        incoming=[{"type": "message", "text": "Есть кто?"}],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert ai_runner.run_calls == []
+    notices = socket.payloads("notice")
+    assert [notice["content"] for notice in notices] == ["Чат на профилактике", "Чат на профилактике"]
+    assert {notice["level"] for notice in notices} == {"warning"}
+    # Сообщение пользователя всё равно сохраняется в истории.
+    assert repository.contents() == ["Есть кто?"]
+
+
+async def test_websocket_escalated_dialog_forwards_to_operator_bridge() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    ai_runner = FakeAgentRunner()
+    bridge = FakeOperatorBridge()
+    services = make_services(repository=repository, ai_runner=ai_runner, bridge=bridge)
+    socket = FakeWebSocket(
+        services=services,
+        query_params={"session_id": SESSION_ID},
+        incoming=[{"type": "message", "text": "Оператор, вы здесь?"}],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert ai_runner.run_calls == []
+    assert bridge.forwarded == [("901", "Оператор, вы здесь?", "Иван Петров")]
+    assert socket.payloads("history")[0]["is_escalated"] is True
+    assert repository.contents() == ["Оператор, вы здесь?"]
+
+
+async def test_websocket_escalated_without_thread_notifies_visitor() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, last_escalation_id=7)
+    bridge = FakeOperatorBridge()
+    services = make_services(
+        config=make_config(escalation_user_notice="Оператор скоро ответит"),
+        repository=repository,
+        bridge=bridge,
+    )
+    socket = FakeWebSocket(
+        services=services,
+        query_params={"session_id": SESSION_ID},
+        incoming=[{"type": "message", "text": "Ау"}],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert bridge.forwarded == []
+    assert [notice["content"] for notice in socket.payloads("notice")] == ["Оператор скоро ответит"]
+
+
+async def test_websocket_agent_failure_sends_error_fallback() -> None:
+    repository = FakeChatRepository()
+    repository.add_session()
+    ai_runner = FakeAgentRunner()
+    ai_runner.raise_on_run = httpx.ConnectError("ai-runner is down")
+    services = make_services(
+        config=make_config(error_fallback_message="Попробуйте ещё раз"),
+        repository=repository,
+        ai_runner=ai_runner,
+    )
+    socket = FakeWebSocket(
+        services=services,
+        query_params={"session_id": SESSION_ID},
+        incoming=[{"type": "message", "text": "Привет"}],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert repository.roles() == ["user"]
+    notices = socket.payloads("notice")
+    assert [(notice["content"], notice["level"]) for notice in notices] == [("Попробуйте ещё раз", "error")]
+
+
+async def test_websocket_agent_escalation_marks_session_and_notifies() -> None:
+    repository = FakeChatRepository()
+    repository.add_session()
+    ai_runner = FakeAgentRunner(
+        RunResponse(agent="Dental Support", output="Подключаю оператора", session_status="escalated", escalated=True)
+    )
+    services = make_services(
+        config=make_config(escalation_user_notice="Подключаю оператора"),
+        repository=repository,
+        ai_runner=ai_runner,
+    )
+    socket = FakeWebSocket(
+        services=services,
+        query_params={"session_id": SESSION_ID},
+        incoming=[{"type": "message", "text": "Хочу к человеку"}],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert repository.sessions[SESSION_ID].is_escalated is True
+    assert repository.roles() == ["user", "assistant"]
+    assert [notice["content"] for notice in socket.payloads("notice")] == ["Подключаю оператора"]
+
+
+async def test_websocket_rejects_disallowed_origin() -> None:
+    services = make_services(config=make_config())
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": "https://evil.example"},
+        query_params={"session_id": SESSION_ID},
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert socket.accepted is False
+    assert socket.closed == [4403]
+    assert socket.sent == []
+
+
+async def test_websocket_invalid_json_does_not_break_connection() -> None:
+    repository = FakeChatRepository()
+    repository.add_session()
+    ai_runner = FakeAgentRunner()
+    services = make_services(repository=repository, ai_runner=ai_runner)
+    socket = FakeWebSocket(
+        services=services,
+        query_params={"session_id": SESSION_ID},
+        incoming=["invalid-json", {"type": "message", "text": "После ошибки"}],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    notices = socket.payloads("notice")
+    assert [(notice["content"], notice["level"]) for notice in notices] == [("Некорректный формат сообщения.", "error")]
+    assert repository.contents() == ["После ошибки", "Ответ ассистента"]
+    assert len(ai_runner.run_calls) == 1
+
+
+# --- TelegramForumBridge --------------------------------------------------
+
+
+async def test_bridge_open_ticket_creates_topic_card_and_release_button() -> None:
+    bridge, bot, _, _ = make_bridge()
+
+    thread_id = await bridge.open_ticket(make_event(7))
+
+    assert thread_id == "901"
+    topic_chat_id, topic_name = bot.topics[0]
+    assert topic_chat_id == OPERATOR_CHAT_ID
+    assert topic_name == "🌐 [Web] 🔴 #7 [high] Иван Петров"
+
+    card = bot.messages[0]
+    assert card["chat_id"] == OPERATOR_CHAT_ID
+    assert card["message_thread_id"] == 901
+    assert "#7" in card["text"]
+    assert "Dental Support" in card["text"]
+    assert "https://shop.example/cart" in card["text"]
+    assert "Иван Петров" in card["text"]
+    button = card["reply_markup"].inline_keyboard[0][0]
+    assert button.text == RELEASE_BUTTON_TEXT
+    assert button.callback_data == RELEASE_CALLBACK_DATA
+
+
+async def test_bridge_without_forum_topics_has_no_thread_and_no_button() -> None:
+    config = make_config(telegram_bridge={"operator_chat_id": OPERATOR_CHAT_ID, "use_forum_topics": False})
+    bridge, bot, _, _ = make_bridge(config=config)
+
+    thread_id = await bridge.open_ticket(make_event(7))
+
+    assert thread_id is None
+    assert bot.topics == []
+    assert bot.messages[0]["message_thread_id"] is None
+    assert bot.messages[0]["reply_markup"] is None
+
+
+async def test_bridge_without_operator_chat_does_not_deliver() -> None:
+    bridge, bot, _, _ = make_bridge(config=make_config())
+
+    thread_id = await bridge.open_ticket(make_event(7))
+
+    assert thread_id is None
+    assert bot.topics == []
+    assert bot.messages == []
+
+
+async def test_bridge_answers_only_own_topic_messages() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    bridge, _, replies, _ = make_bridge(repository=repository)
+
+    # Свой чат и свой топик: ответ уходит в сессию.
+    await bridge._on_message(operator_message())
+    # Чужой чат супергруппы игнорируется.
+    await bridge._on_message(operator_message(chat_id=-1009999999999))
+    # Топик tg_universal_bot (нет сессии с bridge_type="telegram") игнорируется.
+    await bridge._on_message(operator_message(thread_id=555))
+    # Сообщение вне топика игнорируется.
+    await bridge._on_message(operator_message(thread_id=None))
+    # Не-текстовое сообщение игнорируется.
+    await bridge._on_message(operator_message(text=None))
+
+    assert replies == [(SESSION_ID, "Я на связи")]
+
+
+async def test_bridge_ignores_topic_of_another_bridge_type() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="crm", external_thread_id="777", last_escalation_id=7)
+    bridge, _, replies, _ = make_bridge(repository=repository)
+
+    await bridge._on_message(operator_message(thread_id=777))
+
+    assert replies == []
+
+
+async def test_bridge_release_from_own_topic_closes_and_edits_card() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    bridge, bot, _, releases = make_bridge(repository=repository)
+    callback = FakeCallbackQuery(operator_message(message_id=501))
+
+    await bridge._on_release(callback)
+
+    assert releases == [SESSION_ID]
+    assert bot.closed_topics == [(OPERATOR_CHAT_ID, 901)]
+    assert len(bot.edited) == 1
+    edited_chat_id, edited_message_id, edited_text = bot.edited[0]
+    assert (edited_chat_id, edited_message_id) == (OPERATOR_CHAT_ID, 501)
+    assert "закрыт" in edited_text
+    assert callback.answers == ["Диалог возвращён ассистенту"]
+
+
+async def test_bridge_release_from_foreign_topic_is_ignored() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    bridge, bot, _, releases = make_bridge(repository=repository)
+    callback = FakeCallbackQuery(operator_message(thread_id=555))
+
+    await bridge._on_release(callback)
+
+    assert releases == []
+    assert bot.closed_topics == []
+    assert bot.edited == []
+    assert callback.answers == []
+
+
+async def test_bridge_forward_user_message_formats_and_escapes_text() -> None:
+    bridge, bot, _, _ = make_bridge()
+
+    await bridge.forward_user_message("901", "<script>alert(1)</script>", "Иван")
+
+    forwarded = bot.messages[0]
+    assert forwarded["chat_id"] == OPERATOR_CHAT_ID
+    assert forwarded["message_thread_id"] == 901
+    assert "Иван" in forwarded["text"]
+    assert "&lt;script&gt;" in forwarded["text"]
+    assert "<script>" not in forwarded["text"]
+
+
+async def test_bridge_forward_user_message_without_config_is_noop() -> None:
+    bridge, bot, _, _ = make_bridge(config=make_config())
+
+    await bridge.forward_user_message("901", "текст", "Иван")
+
+    assert bot.messages == []
+
+
+# --- create_operator_bridge ----------------------------------------------
+
+
+async def test_create_operator_bridge_returns_telegram_bridge_with_token() -> None:
+    bridge = create_operator_bridge(
+        config_provider=FakeConfigManager(make_config()),
+        repository=FakeChatRepository(),  # type: ignore[arg-type]
+        token=SecretStr(BOT_TOKEN),
+        on_operator_reply=noop_reply,
+        on_operator_release=noop_release,
+        service_code=SERVICE_CODE,
+    )
+
+    assert isinstance(bridge, TelegramForumBridge)
+    assert bridge.bridge_type == "telegram"
+
+
+async def test_create_operator_bridge_falls_back_without_token() -> None:
+    bridge = create_operator_bridge(
+        config_provider=FakeConfigManager(make_config()),
+        repository=FakeChatRepository(),  # type: ignore[arg-type]
+        token=None,
+        on_operator_reply=noop_reply,
+        on_operator_release=noop_release,
+        service_code=SERVICE_CODE,
+    )
+
+    assert isinstance(bridge, NoOpBridge)
+    assert bridge.bridge_type == "none"
+    assert await bridge.open_ticket(make_event(7)) is None
+
+
+@pytest.mark.parametrize("operator_bridge", ["crm", "none"])
+async def test_create_operator_bridge_uses_noop_for_crm_and_none(operator_bridge: str) -> None:
+    bridge = create_operator_bridge(
+        config_provider=FakeConfigManager(make_config(operator_bridge=operator_bridge)),
+        repository=FakeChatRepository(),  # type: ignore[arg-type]
+        token=SecretStr(BOT_TOKEN),
+        on_operator_reply=noop_reply,
+        on_operator_release=noop_release,
+        service_code=SERVICE_CODE,
+    )
+
+    assert isinstance(bridge, NoOpBridge)
+    # CRM и none не доставляют тикеты, но сервис продолжает работать.
+    assert await bridge.open_ticket(make_event(7)) is None
+
+
+# --- Колбэки оператора ----------------------------------------------------
+
+
+def make_callbacks(
+    *,
+    config: WebWidgetConfig | None = None,
+    repository: FakeChatRepository | None = None,
+    ai_runner: FakeAgentRunner | None = None,
+    connections: ConnectionManager | None = None,
+) -> tuple[OperatorCallbacks, FakeChatRepository, FakeAgentRunner, ConnectionManager]:
+    repository = repository or FakeChatRepository()
+    ai_runner = ai_runner or FakeAgentRunner()
+    connections = connections or ConnectionManager()
+    callbacks = OperatorCallbacks(
+        config=FakeConfigManager(config),
+        repository=repository,  # type: ignore[arg-type]
+        ai_runner=ai_runner,
+        connections=connections,
+        service_code=SERVICE_CODE,
+    )
+    return callbacks, repository, ai_runner, connections
+
+
+async def test_on_operator_reply_is_stored_and_pushed_to_socket() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901")
+    connections = ConnectionManager()
+    callbacks, repository, _, _ = make_callbacks(repository=repository, connections=connections)
+    socket = FakeWebSocket(services=make_services(repository=repository, connections=connections))
+    await socket.accept()
+    await connections.connect(SESSION_ID, socket)  # type: ignore[arg-type]
+
+    await callbacks.on_operator_reply(SESSION_ID, "Я на связи")
+
+    assert repository.roles() == ["operator"]
+    assert repository.contents() == ["Я на связи"]
+    delivered = socket.payloads("message")
+    assert [(item["role"], item["content"]) for item in delivered] == [("operator", "Я на связи")]
+
+
+async def test_on_operator_reply_without_open_socket_keeps_history() -> None:
+    """Пользователь закрыл вкладку: активных сокетов нет, ответ всё равно сохранён."""
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901")
+    connections = ConnectionManager()
+    callbacks, repository, _, _ = make_callbacks(repository=repository, connections=connections)
+
+    await callbacks.on_operator_reply(SESSION_ID, "Ответ без вкладки")
+
+    assert connections.has_connections(SESSION_ID) is False
+    assert repository.contents() == ["Ответ без вкладки"]
+    history = await repository.get_history(SESSION_ID)
+    assert [(message.role, message.content) for message in history] == [("operator", "Ответ без вкладки")]
+
+
+async def test_on_operator_reply_drops_stale_socket() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901")
+    connections = ConnectionManager()
+    callbacks, repository, _, _ = make_callbacks(repository=repository, connections=connections)
+    socket = FakeWebSocket(services=make_services(repository=repository, connections=connections))
+    # Сокет числится в реестре, но соединение уже закрыто на транспортном уровне.
+    await connections.connect(SESSION_ID, socket)  # type: ignore[arg-type]
+
+    await callbacks.on_operator_reply(SESSION_ID, "Поздний ответ")
+
+    assert socket.sent == []
+    assert connections.has_connections(SESSION_ID) is False
+    assert repository.contents() == ["Поздний ответ"]
+
+
+async def test_on_operator_reply_for_unknown_session_is_ignored() -> None:
+    callbacks, repository, _, _ = make_callbacks()
+
+    await callbacks.on_operator_reply("web:unknown", "Кому это?")
+
+    assert repository.messages == []
+
+
+async def test_on_operator_release_resets_escalation_and_notifies() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    connections = ConnectionManager()
+    callbacks, repository, ai_runner, _ = make_callbacks(
+        config=make_config(release_user_notice="Оператор завершил диалог"),
+        repository=repository,
+        connections=connections,
+    )
+    socket = FakeWebSocket(services=make_services(repository=repository, connections=connections))
+    await socket.accept()
+    await connections.connect(SESSION_ID, socket)  # type: ignore[arg-type]
+
+    await callbacks.on_operator_release(SESSION_ID)
+
+    assert ai_runner.release_calls == [SESSION_ID]
+    session = repository.sessions[SESSION_ID]
+    assert session.is_escalated is False
+    assert session.external_thread_id is None
+    # last_escalation_id сохраняется: повторный EscalationEvent будет отброшен.
+    assert session.last_escalation_id == 7
+    assert repository.roles() == ["system"]
+    delivered = socket.payloads("message")
+    assert [(item["role"], item["content"]) for item in delivered] == [("system", "Оператор завершил диалог")]
+
+
+async def test_on_operator_release_tolerates_ai_runner_failure() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    ai_runner = FakeAgentRunner()
+    ai_runner.raise_on_release = httpx.ConnectError("ai-runner is down")
+    callbacks, repository, _, _ = make_callbacks(repository=repository, ai_runner=ai_runner)
+
+    await callbacks.on_operator_release(SESSION_ID)
+
+    session = repository.sessions[SESSION_ID]
+    assert session.is_escalated is False
+    assert session.external_thread_id is None
+    assert session.last_escalation_id == 7
+    assert repository.roles() == ["system"]
+
+
+async def test_on_operator_release_for_unknown_session_is_ignored() -> None:
+    callbacks, repository, ai_runner, _ = make_callbacks()
+
+    await callbacks.on_operator_release("web:unknown")
+
+    assert ai_runner.release_calls == ["web:unknown"]
+    assert repository.messages == []
+
+
+# --- Идемпотентность EscalationHandler -----------------------------------
+
+
+async def test_escalation_opens_ticket_and_stores_thread() -> None:
+    repository = FakeChatRepository()
+    repository.add_session()
+    bridge = FakeOperatorBridge(thread_ids=["901"])
+    handler = EscalationHandler(repository=repository, bridge=bridge, service_code=SERVICE_CODE)
+
+    await handler.on_escalation(make_event(7))
+
+    assert [event.escalation_id for event in bridge.opened] == [7]
+    session = repository.sessions[SESSION_ID]
+    assert session.is_escalated is True
+    assert session.bridge_type == "telegram"
+    assert session.external_thread_id == "901"
+    assert session.last_escalation_id == 7
+    assert repository.mark_calls == [(SESSION_ID, "telegram", "901", 7)]
+
+
+async def test_escalation_duplicate_id_does_not_open_ticket_twice() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    bridge = FakeOperatorBridge()
+    handler = EscalationHandler(repository=repository, bridge=bridge, service_code=SERVICE_CODE)
+
+    await handler.on_escalation(make_event(7))
+    await handler.on_escalation(make_event(5))
+
+    assert bridge.opened == []
+    assert repository.mark_calls == []
+    assert repository.messages == []
+    assert repository.sessions[SESSION_ID].last_escalation_id == 7
+
+
+async def test_escalation_reuses_existing_thread() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=3)
+    bridge = FakeOperatorBridge(thread_ids=["999"])
+    handler = EscalationHandler(repository=repository, bridge=bridge, service_code=SERVICE_CODE)
+
+    await handler.on_escalation(make_event(8))
+
+    assert bridge.opened == []
+    assert repository.mark_calls == [(SESSION_ID, "telegram", "901", 8)]
+    session = repository.sessions[SESSION_ID]
+    assert session.external_thread_id == "901"
+    assert session.last_escalation_id == 8
+
+
+async def test_escalation_for_unknown_session_is_ignored() -> None:
+    repository = FakeChatRepository()
+    bridge = FakeOperatorBridge()
+    handler = EscalationHandler(repository=repository, bridge=bridge, service_code=SERVICE_CODE)
+
+    await handler.on_escalation(make_event(7))
+
+    assert bridge.opened == []
+    assert repository.mark_calls == []
