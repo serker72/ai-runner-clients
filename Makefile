@@ -48,7 +48,7 @@ env-test:
 	@FORCE="$${FORCE:-0}" bash scripts/make_env_test.sh "$(ENV_FILE)" "$(TEST_ENV_FILE)"
 
 ## Применить миграции по .env.test и прогнать tests/integration; стек останавливается при выходе.
-test-integration: env-test
+test-integration:
 	@set -e; \
 	cleanup() { echo "stopping stack"; $(TEST_COMPOSE) down -v --remove-orphans >/dev/null 2>&1 || true; }; \
 	trap cleanup EXIT INT TERM; \
