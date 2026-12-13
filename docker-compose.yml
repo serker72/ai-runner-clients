@@ -1,0 +1,34 @@
+# Клиентские сервисы Data Plane. Профили:
+#   tg  — Telegram-бот (make up-tg)
+#   web — веб-виджет (следующий этап)
+name: ${PROJECT_NAME}-${PROJECT_ENVIRONMENT}
+
+x-logging: &default-logging
+  driver: local
+  options:
+    max-size: ${DOCKER_LOG_MAX_SIZE:-20m}
+    max-file: ${DOCKER_LOG_MAX_FILE:-5}
+
+services:
+  tg-universal-bot:
+    build:
+      context: .
+      dockerfile: services/tg_universal_bot/Dockerfile
+    image: ${PROJECT_NAME}-tg-universal-bot:${PROJECT_ENVIRONMENT}
+    profiles: ["tg"]
+    restart: unless-stopped
+    logging: *default-logging
+    env_file:
+      - .env
+      # Локальный .env сервиса создаётся из services/tg_universal_bot/.env.example;
+      # его отсутствие валидируется Pydantic при старте процесса.
+      - path: services/tg_universal_bot/.env
+        required: false
+    entrypoint: ["sh", "-c", "ai-migrate tg_universal_bot upgrade head && exec python -m tg_universal_bot.main"]
+    networks:
+      - runner_mesh
+
+networks:
+  runner_mesh:
+    external: true
+    name: ai-runner-${PROJECT_ENVIRONMENT:-loc}_runner_mesh

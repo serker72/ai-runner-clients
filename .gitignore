@@ -17,6 +17,8 @@ wheels/
 # Secrets / local environment
 **/.env
 env/*.env
+# Параметры контура интеграционных тестов (генерируется `make env-test`)
+.env.test
 
 # PyCharm personal settings
 .idea/*

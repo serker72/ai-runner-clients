@@ -199,3 +199,21 @@ def test_load_database_url_fails_without_any_source(
 
     with pytest.raises(MigrationConfigError, match="DATABASE_URL is not set"):
         load_database_url()
+
+
+def test_resolve_target_for_real_tg_bot_package() -> None:
+    """Реальный пакет сервиса: схема tg_bot, таблица user_sessions и каталог ревизий."""
+    metadata, schema, versions_dir = resolve_target("tg_universal_bot")
+
+    assert schema == "tg_bot"
+    assert metadata.schema == "tg_bot"
+    assert versions_dir.name == "migrations"
+    assert versions_dir.is_dir()
+
+    table = metadata.tables["tg_bot.user_sessions"]
+    assert table.primary_key.columns.keys() == ["user_id"]
+    assert {"last_escalation_id", "topic_id", "is_escalated", "session_id"} <= set(table.columns.keys())
+
+    revisions = sorted(path for path in versions_dir.glob("*.py") if not path.name.startswith("__"))
+    assert revisions, "start migration must be present"
+    assert any("user_sessions" in path.read_text(encoding="utf-8") for path in revisions)

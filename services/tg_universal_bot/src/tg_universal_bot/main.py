@@ -1,0 +1,200 @@
+"""Точка входа сервиса ``tg_universal_bot``."""
+
+from __future__ import annotations
+
+import asyncio
+import logging
+
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.filters import Command, CommandStart
+from aiogram.types import CallbackQuery, Message
+
+from ai_runner_client.config_manager import DynamicConfigManager
+from ai_runner_client.db.base import create_session_factory
+from ai_runner_client.escalation_consumer import EscalationConsumer
+from ai_runner_client.http_client import AiRunnerClient
+from ai_runner_client.logging import configure_logging
+from ai_runner_client.settings import secret_value
+from tg_universal_bot.aiogram_gateway import AiogramGateway
+from tg_universal_bot.bot_config import TelegramBotConfig
+from tg_universal_bot.env_settings import TgBotEnvSettings
+from tg_universal_bot.handlers import OperatorHandlers, UserContext, UserHandlers
+from tg_universal_bot.handlers.operator import RELEASE_CALLBACK_PREFIX
+from tg_universal_bot.repository import TgSessionRepository
+
+logger = logging.getLogger(__name__)
+
+AGENT_CALLBACK_PREFIX = "agent:"
+
+
+def _user_context(message: Message) -> UserContext | None:
+    if message.from_user is None:
+        return None
+    full_name = " ".join(part for part in (message.from_user.full_name,) if part).strip()
+    return UserContext(
+        user_id=message.from_user.id,
+        chat_id=message.chat.id,
+        username=message.from_user.username,
+        full_name=full_name,
+    )
+
+
+def _is_operator_message(message: Message, config_manager: DynamicConfigManager[TelegramBotConfig]) -> bool:
+    config = config_manager.current_config
+    if config is None or config.operator_chat_id is None:
+        return False
+    return message.chat.id == config.operator_chat_id and message.message_thread_id is not None
+
+
+def build_router(
+    *,
+    user_handlers: UserHandlers,
+    operator_handlers: OperatorHandlers,
+    config_manager: DynamicConfigManager[TelegramBotConfig],
+) -> Router:
+    """Собирает aiogram Router: команды пользователя, топики операторов и inline-кнопки."""
+    router = Router(name="tg_universal_bot")
+
+    @router.message(CommandStart())
+    async def handle_start(message: Message) -> None:
+        if _is_operator_message(message, config_manager):
+            await _handle_topic_message(message, operator_handlers)
+            return
+        ctx = _user_context(message)
+        if ctx is not None:
+            await user_handlers.on_start(ctx)
+
+    @router.message(Command("switch"))
+    async def handle_switch(message: Message) -> None:
+        if _is_operator_message(message, config_manager):
+            await _handle_topic_message(message, operator_handlers)
+            return
+        ctx = _user_context(message)
+        if ctx is not None:
+            await user_handlers.on_switch(ctx)
+
+    @router.callback_query(F.data.startswith(AGENT_CALLBACK_PREFIX))
+    async def handle_agent_choice(callback: CallbackQuery) -> None:
+        if callback.data is None or callback.from_user is None or callback.message is None:
+            await callback.answer()
+            return
+        agent = callback.data[len(AGENT_CALLBACK_PREFIX) :]
+        ctx = UserContext(
+            user_id=callback.from_user.id,
+            chat_id=callback.message.chat.id,
+            username=callback.from_user.username,
+            full_name=callback.from_user.full_name,
+        )
+        await user_handlers.on_agent_selected(ctx, agent)
+        await callback.answer()
+
+    @router.callback_query(F.data.startswith(RELEASE_CALLBACK_PREFIX))
+    async def handle_release(callback: CallbackQuery) -> None:
+        if callback.data is None or callback.message is None:
+            await callback.answer()
+            return
+        session_id = callback.data[len(RELEASE_CALLBACK_PREFIX) :]
+        await operator_handlers.on_release(
+            session_id,
+            message_id=callback.message.message_id,
+            callback_query_id=callback.id,
+        )
+
+    @router.message(F.text)
+    async def handle_text(message: Message) -> None:
+        if message.text is None:
+            return
+        if _is_operator_message(message, config_manager):
+            await _handle_topic_message(message, operator_handlers)
+            return
+        ctx = _user_context(message)
+        if ctx is not None:
+            await user_handlers.on_message(ctx, message.text)
+
+    return router
+
+
+async def _handle_topic_message(message: Message, operator_handlers: OperatorHandlers) -> None:
+    if message.message_thread_id is None or not message.text:
+        return
+    await operator_handlers.on_operator_message(message.message_thread_id, message.text)
+
+
+async def run() -> None:
+    """Запускает бота, hot-reload конфига и консьюмер эскалаций."""
+    settings = TgBotEnvSettings()
+    configure_logging(
+        settings.log_level,
+        settings.app_log_format,
+        service_code=settings.service_code,
+    )
+    logger.info("starting tg_universal_bot", extra={"service_code": settings.service_code})
+
+    engine, session_factory = create_session_factory(secret_value(settings.database_url))
+    repository = TgSessionRepository(session_factory)
+    ai_runner = AiRunnerClient(
+        base_url=settings.ai_runner_base_url,
+        api_key=settings.ai_runner_api_key,
+    )
+    config_manager = DynamicConfigManager[TelegramBotConfig](
+        client=ai_runner,
+        service_code=settings.service_code,
+        display_name=settings.display_name,
+        config_model=TelegramBotConfig,
+        rabbitmq_url=settings.rabbitmq_url,
+    )
+    bot = Bot(token=secret_value(settings.telegram_bot_token))
+    gateway = AiogramGateway(bot)
+
+    user_handlers = UserHandlers(
+        config_manager=config_manager,
+        repository=repository,
+        ai_runner=ai_runner,
+        gateway=gateway,
+        service_code=settings.service_code,
+    )
+    operator_handlers = OperatorHandlers(
+        config_manager=config_manager,
+        repository=repository,
+        ai_runner=ai_runner,
+        gateway=gateway,
+        service_code=settings.service_code,
+    )
+    escalation_consumer = EscalationConsumer(
+        service_code=settings.service_code,
+        rabbitmq_url=settings.rabbitmq_url,
+        exchange_name=settings.rabbitmq_escalation_exchange,
+        on_escalation=operator_handlers.handle_escalation,
+    )
+
+    dispatcher = Dispatcher()
+    dispatcher.include_router(
+        build_router(
+            user_handlers=user_handlers,
+            operator_handlers=operator_handlers,
+            config_manager=config_manager,
+        )
+    )
+
+    await config_manager.start()
+    await escalation_consumer.start()
+    try:
+        await dispatcher.start_polling(bot)
+    finally:
+        await escalation_consumer.stop()
+        await config_manager.stop()
+        await ai_runner.aclose()
+        await bot.session.close()
+        await engine.dispose()
+        logger.info("tg_universal_bot stopped", extra={"service_code": settings.service_code})
+
+
+def main() -> None:
+    try:
+        asyncio.run(run())
+    except (KeyboardInterrupt, SystemExit):  # pragma: no cover - штатная остановка контейнера
+        logger.info("tg_universal_bot interrupted")
+
+
+if __name__ == "__main__":  # pragma: no cover
+    main()

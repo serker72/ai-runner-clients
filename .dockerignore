@@ -1,0 +1,13 @@
+# Контекст сборки — корень репозитория; лишнее в образ не попадает.
+.git
+.idea
+.venv
+**/__pycache__
+**/*.pyc
+.mypy_cache
+.pytest_cache
+.ruff_cache
+.test-data
+**/.env
+docs
+tests

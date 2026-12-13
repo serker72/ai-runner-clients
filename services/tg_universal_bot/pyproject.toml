@@ -1,0 +1,23 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "tg-universal-bot"
+version = "0.1.0"
+description = "Универсальный Telegram-бот (Data Plane ai-runner)"
+requires-python = ">=3.13"
+dependencies = [
+    "ai-runner-client",
+    "aiogram>=3.15",
+    "httpx>=0.27",
+    "pydantic>=2.9",
+    "pydantic-settings>=2.6",
+    "sqlalchemy[asyncio]>=2.0.36",
+]
+
+[tool.uv.sources]
+ai-runner-client = { workspace = true }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/tg_universal_bot"]

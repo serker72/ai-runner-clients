@@ -1,0 +1,45 @@
+"""Модели БД сервиса ``tg_universal_bot`` (PostgreSQL-схема ``tg_bot``)."""
+
+from __future__ import annotations
+
+from datetime import datetime
+from typing import TYPE_CHECKING
+
+from sqlalchemy import BigInteger, Boolean, DateTime, String, func
+from sqlalchemy.orm import Mapped, mapped_column
+
+from ai_runner_client.db.base import make_schema_base
+
+SCHEMA = "tg_bot"
+
+if TYPE_CHECKING:
+    # Статическая заглушка для mypy: реальный Base создаётся динамически ниже.
+    from sqlalchemy.orm import DeclarativeBase
+
+    class Base(DeclarativeBase):
+        """Базовый класс моделей схемы ``tg_bot`` (см. ``make_schema_base``)."""
+
+else:
+    Base = make_schema_base(SCHEMA)
+
+
+class UserSession(Base):
+    """Активная сессия пользователя Telegram в ``ai-runner``."""
+
+    __tablename__ = "user_sessions"
+
+    user_id: Mapped[int] = mapped_column(BigInteger, primary_key=True)
+    chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    service_code: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    active_agent: Mapped[str] = mapped_column(String(255), nullable=False)
+    session_id: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
+    is_escalated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
+    topic_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    # Сохраняется и после release: защита от повторных EscalationEvent (at-least-once).
+    last_escalation_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        server_default=func.now(),
+        onupdate=func.now(),
+    )

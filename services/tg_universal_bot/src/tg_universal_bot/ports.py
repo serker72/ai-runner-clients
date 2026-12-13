@@ -1,0 +1,86 @@
+"""Порты (Protocol) сервиса: транспорт в Telegram и клиент агентов ``ai-runner``."""
+
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Any, Protocol, TypeVar
+
+from ai_runner_client.schemas import RunResponse, SessionStatusResponse
+from tg_universal_bot.bot_config import AgentOption
+
+T_co = TypeVar("T_co", covariant=True)
+
+
+class ConfigProvider(Protocol[T_co]):
+    """Актуальный конфиг + признак ``is_active`` (реализация — ``DynamicConfigManager``)."""
+
+    @property
+    def current_config(self) -> T_co | None: ...
+
+    @property
+    def is_active(self) -> bool: ...
+
+
+class AgentRunner(Protocol):
+    """Подмножество публичного API ``ai-runner``, используемое ботом."""
+
+    async def run_agent(
+        self,
+        agent_name: str,
+        prompt: str,
+        session_id: str,
+        client_context: dict[str, Any] | None = None,
+    ) -> RunResponse: ...
+
+    async def release_session(self, session_id: str) -> SessionStatusResponse: ...
+
+
+class TelegramGateway(Protocol):
+    """Транспорт в Telegram, отвязанный от aiogram для unit-тестов."""
+
+    async def send_text(self, chat_id: int, text: str, *, thread_id: int | None = None) -> int:
+        """Отправляет текст (с разбивкой > 4096 символов) и возвращает ``message_id``."""
+        ...
+
+    async def send_typing(self, chat_id: int) -> None:
+        """Показывает пользователю статус «печатает…»."""
+        ...
+
+    async def send_agent_choice(
+        self,
+        chat_id: int,
+        agents: Sequence[AgentOption],
+        *,
+        text: str,
+        thread_id: int | None = None,
+    ) -> int:
+        """Отправляет inline-клавиатуру выбора агента."""
+        ...
+
+    async def create_topic(self, chat_id: int, name: str) -> int | None:
+        """Создаёт Forum Topic и возвращает его ``message_thread_id``."""
+        ...
+
+    async def send_card(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        thread_id: int | None,
+        callback_text: str,
+        callback_data: str,
+    ) -> int:
+        """Отправляет HTML-карточку с inline-кнопкой и возвращает ``message_id``."""
+        ...
+
+    async def edit_card(self, chat_id: int, message_id: int, text: str) -> None:
+        """Редактирует ранее отправленную карточку."""
+        ...
+
+    async def close_topic(self, chat_id: int, thread_id: int) -> None:
+        """Закрывает Forum Topic."""
+        ...
+
+    async def answer_callback(self, callback_query_id: str, text: str) -> None:
+        """Отвечает на нажатие inline-кнопки."""
+        ...

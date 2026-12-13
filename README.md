@@ -9,8 +9,13 @@
 ```text
 libs/ai_runner_client/   # Общий SDK: настройки, JSON-логи, HTTP-клиент,
                          # hot-reload конфига, консьюмер эскалаций, БД и раннер ai-migrate
+services/tg_universal_bot/
+                         # Telegram-бот: aiogram-роутер, сессии в схеме tg_bot,
+                         # топики операторов и идемпотентная обработка эскалаций
 scripts/init_db.sh       # Идемпотентное создание роли и БД ai_runner_clients (make init-db)
 tests/unit/              # Быстрые unit-тесты без внешних Postgres/RabbitMQ
+tests/integration/       # Интеграционные тесты на изолированном стеке (make test-integration)
+docker-compose.yml       # Профили tg / web / test, внешняя сеть runner_mesh, x-logging
 docs/design-plan.md      # Источник истины по этапам разработки
 ```
 
@@ -56,8 +61,53 @@ make init-db
 и каталог `migrations/` с ревизиями:
 
 ```bash
+```bash
 uv run ai-migrate <service_package> revision -m "message"   # новая ревизия
 uv run ai-migrate <service_package> upgrade head            # применить миграции
+make migrate-tg                                             # миграции схемы tg_bot
+```
+
+## Docker Compose
+
+Единый `docker-compose.yml` описывает все профили, имя проекта — `${PROJECT_NAME}-${PROJECT_ENVIRONMENT}`
+(например, `ai-runner-clients-loc`), логи — через `x-logging: &default-logging` (`driver: local`),
+сеть `runner_mesh` подключается как внешняя (`ai-runner-${PROJECT_ENVIRONMENT}_runner_mesh`).
+
+```bash
+make up-tg   # профиль tg: сборка образа + миграции в entrypoint + запуск бота
+make down    # остановить профиль tg
+```
+
+`tg-universal-bot` читает каскад `.env` → `services/tg_universal_bot/.env`, применяет
+`ai-migrate tg_universal_bot upgrade head` перед стартом и публикует JSON-логи в stdout.
+
+## Тесты
+
+```bash
+make test   # unit-тесты на хосте: без Postgres, RabbitMQ и Docker
+```
+
+Unit-тесты (`tests/unit/`) работают на фейках Telegram-шлюза, репозитория и HTTP-клиента
+`ai-runner`, поэтому не требуют внешней инфраструктуры.
+
+### Интеграционные тесты (`tests/integration/`)
+
+Интеграционные тесты не поднимают собственную инфраструктуру: они работают с тестовым стеком
+`ai-runner`, параметры подключения берутся из `.env.test` (проект `ai-runner-clients-test`).
+
+```bash
+make env-test                # создать .env.test из .env (FORCE=1 — перезаписать)
+make test-integration        # применить миграции tg_bot и прогнать tests/integration
+make test-integration-down   # остановить стек (down -v --remove-orphans)
+```
+
+- `.env.test` генерируется из `.env` **без** реальных ключей внешних API: секреты
+  (`AI_RUNNER_API_KEY`, `TELEGRAM_BOT_TOKEN`, `DATABASE_URL`, `RABBITMQ_URL`) заменяются
+  тестовыми заглушками; актуальные параметры тестового стенда правятся в `.env.test` вручную.
+  Существующий `.env.test` не перезаписывается без `FORCE=1`.
+- `.env.test` в `.gitignore`.
+- `test-integration` останавливает стек проекта при любом выходе (в том числе при падении тестов);
+  отсутствие `tests/integration/test_*.py` не считается ошибкой.
 ```
 
 ## Наблюдаемость
