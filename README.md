@@ -75,10 +75,13 @@ make migrate-web                                            # схема web_wid
 
 - `make migrate-tg` и `make migrate-web` предназначены **только** для рабочего контура `loc`:
   `ai-migrate` читает `DATABASE_URL` из `.env` (переменные окружения процесса приоритетнее файла).
-- Тестовый контур описывается `.env.test` (`make env-test`). `make test-integration` зависит от
-  `init-db-test` (идемпотентное создание роли и БД по `.env.test`), а затем сам накатывает
-  миграции `tg_bot` и `web_widget` на тестовую БД, экспортируя переменные `.env.test` в окружение
-  процесса. Рабочая схема контура `loc` при этом не затрагивается.
+- Тестовый контур описывается файлом `.env.test`, который создаётся и поддерживается **вручную**:
+  ни одна цель `Makefile` его не генерирует и не перезаписывает (пароль роли `clients_user`
+  и прочие секреты хранятся только там). `make test-integration` зависит от `init-db-test`
+  (идемпотентное создание роли и БД по `.env.test`), затем в контейнере `ai-runner-clients-test`
+  прогоняет `pytest tests/integration`; миграции `tg_bot` и `web_widget` накатывает one-shot
+  контейнер `db_upgrade`, а `web-chat-widget` предварительно проходит healthcheck. Рабочая схема
+  контура `loc` при этом не затрагивается.
 
 ## Docker Compose
 
@@ -158,21 +161,22 @@ Unit-тесты (`tests/unit/`) работают на фейках Telegram-шл
 `ai-runner`, параметры подключения берутся из `.env.test` (проект `ai-runner-clients-test`).
 
 ```bash
-```bash
-make env-test                # создать .env.test из .env (FORCE=1 — перезаписать)
-make test-integration        # init-db-test + миграции tg_bot/web_widget по .env.test + tests/integration
-make test-integration-down   # остановить стек (down -v --remove-orphans)
+make test-integration        # init-db-test + стек профилей web/test, pytest tests/integration в контейнере
+make test-integration-down   # остановить тестовый стек (down --remove-orphans)
 ```
 
-- `.env.test` генерируется из `.env` **без** реальных ключей внешних API: секреты
-  (`AI_RUNNER_API_KEY`, `TELEGRAM_BOT_TOKEN`, `DATABASE_URL`, `RABBITMQ_URL`) заменяются
-  тестовыми заглушками; актуальные параметры тестового стенда правятся в `.env.test` вручную.
-  Существующий `.env.test` не перезаписывается без `FORCE=1`.
-- `.env.test` в `.gitignore`.
-- `test-integration` зависит от `init-db-test`, накатывает миграции на тестовую БД и останавливает
-  стек проекта при любом выходе (в том числе при падении тестов); отсутствие
-  `tests/integration/test_*.py` не считается ошибкой.
-```
+- Конфигурация тестового контура двухуровневая, как и у `loc`: корневой `.env.test` содержит
+  только общую инфраструктуру (`PROJECT_ENVIRONMENT=test`, сеть `ai-runner-test_runner_mesh`,
+  креды ядра, `DATABASE_URL`), а идентификация и секреты сервисов — в
+  `services/<service>/.env.test` (`SERVICE_CODE`, `DISPLAY_NAME`, токены ботов).
+- Все эти файлы ведутся **вручную** и не перезаписываются ни одной целью `Makefile`.
+  Пароль роли `clients_user` из `DATABASE_URL` синхронизирует `init-db-test`.
+- `.env.test` и `**/.env.test` в `.gitignore`.
+- Тесты выполняются внутри контейнера `ai-runner-clients-test` (`tests/Dockerfile`, профиль
+  `test`): исходники монтируются `:ro`, зависимости и `pytest` ставятся в образе. Запуск идёт
+  после `db_upgrade` (`service_completed_successfully`) и `web-chat-widget` (`service_healthy`),
+  а стек проекта гасится при любом выходе, включая падение тестов.
+
 
 ## Наблюдаемость
 

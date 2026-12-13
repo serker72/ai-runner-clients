@@ -10,6 +10,7 @@ from pydantic import SecretStr, ValidationError
 from pydantic_settings import SettingsConfigDict
 
 from ai_runner_client.settings import BaseClientEnvSettings
+from web_chat_widget.env_settings import WebWidgetEnvSettings
 
 ENV_VARS = (
     "AI_RUNNER_BASE_URL",
@@ -122,3 +123,24 @@ def test_unknown_keys_are_ignored(project_dir: Path) -> None:
 def test_missing_required_fields_raise(project_dir: Path) -> None:
     with pytest.raises(ValidationError):
         ServiceSettings()
+
+
+def test_blank_operator_token_means_unconfigured() -> None:
+    """``OPERATOR_TG_BOT_TOKEN=`` — это None: пустой токен не должен дойти до aiogram.
+
+    ``Bot("")`` падает на валидации ещё в конструкторе, поэтому пустое значение
+    из .env.test трактуется как «мост к операторам не настроен» (NoOpBridge).
+    """
+    settings = WebWidgetEnvSettings.model_validate(
+        {
+            "ai_runner_base_url": "http://ai-runner:8000",
+            "ai_runner_api_key": "key",
+            "rabbitmq_url": "amqp://user:pass@rabbitmq:5672/",
+            "database_url": "postgresql+psycopg://user:pass@postgres:5432/db",
+            "service_code": "test_web_chat_widget",
+            "display_name": "Test web chat widget",
+            "operator_tg_bot_token": "",
+        }
+    )
+
+    assert settings.operator_tg_bot_token is None
