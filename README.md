@@ -28,6 +28,7 @@ docs/design-plan.md      # Источник истины по этапам ра�
 ```bash
 uv sync --all-packages   # единое корневое .venv (Python 3.13)
 cp .env.example .env     # заполните секреты
+make                     # список целей Makefile (make help)
 make init-db             # роль + БД ai_runner_clients в PostgreSQL ядра
 make lint                # ruff check + ruff format --check + mypy
 make test                # pytest tests/unit
