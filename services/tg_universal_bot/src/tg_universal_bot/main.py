@@ -15,6 +15,7 @@ from ai_runner_client.escalation_consumer import EscalationConsumer
 from ai_runner_client.http_client import AiRunnerClient
 from ai_runner_client.logging import configure_logging
 from ai_runner_client.settings import secret_value
+from ai_runner_client.telegram import create_telegram_bot
 from tg_universal_bot.aiogram_gateway import AiogramGateway
 from tg_universal_bot.bot_config import TelegramBotConfig
 from tg_universal_bot.env_settings import TgBotEnvSettings
@@ -120,6 +121,14 @@ async def _handle_topic_message(message: Message, operator_handlers: OperatorHan
     await operator_handlers.on_operator_message(message.message_thread_id, message.text)
 
 
+def build_bot(settings: TgBotEnvSettings) -> Bot:
+    """Создаёт клиент Bot API; прокси (``TELEGRAM_PROXY_URL``) применяется точечно."""
+    return create_telegram_bot(
+        secret_value(settings.telegram_bot_token),
+        proxy_url=settings.telegram_proxy_url,
+    )
+
+
 async def run() -> None:
     """Запускает бота, hot-reload конфига и консьюмер эскалаций."""
     settings = TgBotEnvSettings()
@@ -143,7 +152,7 @@ async def run() -> None:
         config_model=TelegramBotConfig,
         rabbitmq_url=settings.rabbitmq_url,
     )
-    bot = Bot(token=secret_value(settings.telegram_bot_token))
+    bot = build_bot(settings)
     gateway = AiogramGateway(bot)
 
     user_handlers = UserHandlers(

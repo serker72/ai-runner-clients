@@ -37,6 +37,7 @@ def create_operator_bridge(
     token: SecretStr | None,
     on_operator_reply: OperatorReplyCallback,
     on_operator_release: OperatorReleaseCallback,
+    proxy_url: SecretStr | str | None = None,
     service_code: str | None = None,
 ) -> OperatorBridge:
     """Выбирает реализацию моста по актуальному ``operator_bridge``.
@@ -58,6 +59,7 @@ def create_operator_bridge(
             repository=repository,
             on_operator_reply=on_operator_reply,
             on_operator_release=on_operator_release,
+            proxy_url=proxy_url,
             service_code=service_code,
         )
 

@@ -13,6 +13,7 @@ from ai_runner_client.schemas import (
     SessionStatusResponse,
 )
 from ai_runner_client.settings import BaseClientEnvSettings, secret_value
+from ai_runner_client.telegram import create_telegram_bot
 
 __version__ = "0.1.0"
 
@@ -29,5 +30,6 @@ __all__ = [
     "SessionStatusResponse",
     "__version__",
     "configure_logging",
+    "create_telegram_bot",
     "secret_value",
 ]

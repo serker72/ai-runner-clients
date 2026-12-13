@@ -48,6 +48,9 @@ services:
       - path: ${TG_ENV_FILE:-services/tg_universal_bot/.env}
         required: false
     entrypoint: ["sh", "-c", "exec python -m tg_universal_bot.main"]
+    # Прокси (TELEGRAM_PROXY_URL) может жить на хосте: socks5://host.docker.internal:1080.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     depends_on:
       db_upgrade:
         condition: service_completed_successfully
@@ -71,6 +74,9 @@ services:
     # Виджет и demo.html публикуются только на loopback хоста (снаружи — reverse-proxy).
     ports:
       - "127.0.0.1:${WEB_WIDGET_PORT:-8080}:8080"
+    # Прокси моста к операторам тоже может жить на хосте.
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
     # healthcheck без установки curl в образ: стандартная библиотека Python.
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/health', timeout=2)"]

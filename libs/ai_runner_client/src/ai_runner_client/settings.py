@@ -2,9 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Any, Literal
 
-from pydantic import SecretStr
+from pydantic import SecretStr, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -28,6 +28,17 @@ class BaseClientEnvSettings(BaseSettings):
     database_url: SecretStr
     log_level: str = "INFO"
     app_log_format: Literal["json", "text"] = "json"
+    # Прокси только для клиентов Telegram Bot API (см. ``create_telegram_bot``):
+    # трафик к ai-runner, PostgreSQL и RabbitMQ глобальными HTTP_PROXY не проксируется.
+    telegram_proxy_url: SecretStr | None = None
+
+    @field_validator("telegram_proxy_url", mode="before")
+    @classmethod
+    def _blank_proxy_means_disabled(cls, value: Any) -> Any:
+        """``TELEGRAM_PROXY_URL=`` и строка из пробелов трактуются как «прокси нет»."""
+        if isinstance(value, str) and not value.strip():
+            return None
+        return value
 
 
 def secret_value(value: SecretStr | str) -> str:

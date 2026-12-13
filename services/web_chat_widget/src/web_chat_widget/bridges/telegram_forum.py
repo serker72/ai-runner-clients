@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 
-from aiogram import Bot, Dispatcher, F, Router
+from aiogram import Dispatcher, F, Router
 from aiogram.enums import ParseMode
 from aiogram.exceptions import TelegramAPIError
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
@@ -14,6 +14,7 @@ from pydantic import SecretStr
 
 from ai_runner_client.schemas import EscalationEvent
 from ai_runner_client.settings import secret_value
+from ai_runner_client.telegram import create_telegram_bot
 from web_chat_widget.bridges.base import OperatorReleaseCallback, OperatorReplyCallback, SessionLookup
 from web_chat_widget.formatting import (
     format_release_card,
@@ -51,9 +52,10 @@ class TelegramForumBridge:
         repository: SessionLookup,
         on_operator_reply: OperatorReplyCallback,
         on_operator_release: OperatorReleaseCallback,
+        proxy_url: SecretStr | str | None = None,
         service_code: str | None = None,
     ) -> None:
-        self._bot = Bot(token=secret_value(token))
+        self._bot = create_telegram_bot(secret_value(token), proxy_url=proxy_url)
         self._config_provider = config_provider
         self._repository = repository
         self._on_operator_reply = on_operator_reply

@@ -45,6 +45,33 @@ make test                # pytest tests/unit
 - Бизнес- и UX-настройки живут в Pydantic-моделях, регистрируются в `ai-runner` при старте
   и редактируются через SQLAdmin (hot-reload).
 
+### Прокси для Telegram Bot API (`TELEGRAM_PROXY_URL`)
+
+Если из окружения нет прямого доступа к `api.telegram.org`, прокси задаётся **только** для
+клиентов `aiogram`:
+
+```dotenv
+# корневой .env или services/<service>/.env (переопределение уровня 1)
+TELEGRAM_PROXY_URL=socks5://user:pass@host.docker.internal:1080
+```
+
+- Поддерживаются схемы `http://`, `https://`, `socks5://` (и `socks4://`): в SDK добавлены
+  `aiogram` и `aiohttp-socks`, без которых aiogram не умеет SOCKS.
+- Пустое значение (`TELEGRAM_PROXY_URL=`) или строка из пробелов трактуется как «прокси нет»,
+  поэтому шаблон `.env.example` можно копировать как есть.
+- Прокси на хосте доступен контейнерам как `host.docker.internal`: сервисы `tg-universal-bot`
+  и `web-chat-widget` объявляют `extra_hosts: host.docker.internal:host-gateway`.
+  Примеры: `socks5://host.docker.internal:1080`, `http://host.docker.internal:2080`.
+- Глобальные `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY` **не используются** намеренно: они
+  перехватили бы и внутренний трафик (`ai-runner`, PostgreSQL, RabbitMQ через сеть `runner_mesh`),
+  сломав вызовы API, миграции и RabbitMQ. Поэтому прокси применяется точечно — единая фабрика
+  `ai_runner_client.create_telegram_bot()` передаёт `AiohttpSession(proxy=...)` в `Bot`.
+- `TELEGRAM_PROXY_URL` наследуется обоими сервисами от `BaseClientEnvSettings`: у
+  `web_chat_widget` он действует на служебный бот-мост (`OPERATOR_TG_BOT_TOKEN`) и может быть
+  переопределён в `services/web_chat_widget/.env`.
+- Учётные данные прокси не попадают в логи: при включённом прокси пишется `INFO` с маской
+  `scheme://host:port`, а `SecretStr` маскирует значение в `repr()` настроек.
+
 ## База данных и миграции
 
 Все клиентские сервисы используют одну БД `ai_runner_clients`, но изолированы по PostgreSQL-схемам

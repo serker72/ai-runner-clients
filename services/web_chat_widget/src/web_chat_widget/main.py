@@ -67,6 +67,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         token=settings.operator_tg_bot_token,
         on_operator_reply=callbacks.on_operator_reply,
         on_operator_release=callbacks.on_operator_release,
+        proxy_url=settings.telegram_proxy_url,
         service_code=settings.service_code,
     )
     escalation_handler = EscalationHandler(
