@@ -5,11 +5,12 @@ from __future__ import annotations
 from typing import Any
 
 import pytest
+from aio_pika import ExchangeType
 from pydantic import SecretStr
 
 from ai_runner_client.escalation_consumer import EscalationConsumer
 from ai_runner_client.schemas import EscalationEvent
-from fakes import FakeAmqp, FakeMessage
+from fakes import FakeAmqp, FakeConnection, FakeMessage
 
 PAYLOAD: dict[str, Any] = {
     "escalation_id": 42,
@@ -147,6 +148,47 @@ async def test_prefetch_count_is_configurable() -> None:
     await consumer.start()
 
     assert amqp.channel.prefetch_count == 5
+
+    await consumer.stop()
+
+
+async def test_reuses_exchange_declared_by_core() -> None:
+    """Топологию ``support.escalations`` объявляет ядро: клиент её не переобъявляет.
+
+    Повторное объявление того же exchange с другими аргументами брокер отклоняет
+    (``PRECONDITION_FAILED``), поэтому существующий exchange только проверяется
+    passive-запросом.
+    """
+    amqp = FakeAmqp()
+    connection = await amqp.connect("amqp://guest:guest@localhost:5672/")
+    core_channel = await connection.channel()
+    core_exchange = await core_channel.declare_exchange(
+        "support.escalations",
+        ExchangeType.TOPIC,
+        durable=True,
+        arguments={"alternate-exchange": "support.escalations.unrouted"},
+    )
+
+    async def handler(event: EscalationEvent) -> None:
+        await _noop()
+
+    async def connect(_url: str) -> FakeConnection:
+        return connection
+
+    consumer = EscalationConsumer(
+        service_code="tg_demo",
+        rabbitmq_url=SecretStr("amqp://guest:guest@localhost:5672/"),
+        on_escalation=handler,
+        connect=connect,
+    )
+    await consumer.start()
+
+    client_channel = connection.channels[-1]
+    assert core_channel.exchanges == [core_exchange]
+    # Клиент не объявлял exchange — только забрал существующий и создал свою очередь.
+    assert client_channel.exchanges == []
+    assert [queue.name for queue in client_channel.queues] == ["support.escalation.tg_demo"]
+    assert client_channel.queues[-1].bindings == [("support.escalations", "tg_demo")]
 
     await consumer.stop()
 

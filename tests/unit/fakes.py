@@ -6,6 +6,8 @@ import json
 from collections.abc import Awaitable, Callable
 from typing import Any
 
+from aio_pika.exceptions import ChannelNotFoundEntity
+
 ConsumerCallback = Callable[[Any], Awaitable[None]]
 
 
@@ -61,11 +63,18 @@ class FakeQueue:
 
 
 class FakeChannel:
-    def __init__(self) -> None:
+    def __init__(self, connection: FakeConnection | None = None) -> None:
+        self._connection = connection
+        # exchange, объявленные именно на этом канале (видимость — как на брокере).
         self.exchanges: list[FakeExchange] = []
         self.queues: list[FakeQueue] = []
         self.prefetch_count: int | None = None
         self.closed: bool = False
+
+    @property
+    def broker_exchanges(self) -> list[FakeExchange]:
+        """Exchange видны на всех каналах соединения, как в RabbitMQ."""
+        return self._connection.exchanges if self._connection is not None else self.exchanges
 
     async def set_qos(self, prefetch_count: int = 0, **kwargs: Any) -> None:
         self.prefetch_count = prefetch_count
@@ -80,7 +89,18 @@ class FakeChannel:
     ) -> FakeExchange:
         exchange = FakeExchange(name, _exchange_type_value(type), {"durable": durable, **kwargs})
         self.exchanges.append(exchange)
+        if self._connection is not None:
+            self._connection.exchanges.append(exchange)
         return exchange
+
+    async def get_exchange(self, name: str, *, ensure: bool = True) -> FakeExchange:
+        """Пассивная проверка exchange: как и брокер, 404 при отсутствии."""
+        for exchange in self.broker_exchanges:
+            if exchange.name == name:
+                return exchange
+        if ensure:
+            raise ChannelNotFoundEntity(404, f"NOT_FOUND - no exchange '{name}' in vhost '/'")
+        return FakeExchange(name, "topic", {})
 
     async def declare_queue(
         self,
@@ -105,10 +125,12 @@ class FakeChannel:
 class FakeConnection:
     def __init__(self) -> None:
         self.channels: list[FakeChannel] = []
+        # Exchange живут на уровне брокера: один и тот же объект виден любому каналу.
+        self.exchanges: list[FakeExchange] = []
         self.closed: bool = False
 
     async def channel(self, *args: Any, **kwargs: Any) -> FakeChannel:
-        channel = FakeChannel()
+        channel = FakeChannel(self)
         self.channels.append(channel)
         return channel
 

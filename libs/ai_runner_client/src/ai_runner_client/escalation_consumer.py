@@ -6,7 +6,13 @@ import logging
 from collections.abc import Awaitable, Callable
 
 from aio_pika import ExchangeType
-from aio_pika.abc import AbstractConnection, AbstractIncomingMessage
+from aio_pika.abc import (
+    AbstractChannel,
+    AbstractConnection,
+    AbstractExchange,
+    AbstractIncomingMessage,
+)
+from aio_pika.exceptions import ChannelNotFoundEntity
 from pydantic import SecretStr, ValidationError
 
 from ai_runner_client.config_manager import ConnectFactory, default_connect
@@ -53,11 +59,10 @@ class EscalationConsumer:
         self._consumer_tag: str | None = None
 
     async def start(self) -> None:
-        """Объявляет exchange/очередь, биндит их и подписывается на сообщения."""
-        self._connection = await self._connect(self._rabbitmq_url)
-        channel = await self._connection.channel()
-        await channel.set_qos(prefetch_count=self._prefetch_count)
-        exchange = await channel.declare_exchange(self.exchange_name, ExchangeType.TOPIC, durable=True)
+        """Подключается, получает exchange эскалаций и подписывается на свою очередь."""
+        connection = await self._connect(self._rabbitmq_url)
+        self._connection = connection
+        channel, exchange = await self._open_exchange(connection)
         queue = await channel.declare_queue(self.queue_name, durable=True, auto_delete=False)
         await queue.bind(exchange, routing_key=self.service_code)
         self._consumer_tag = await queue.consume(self._on_message)
@@ -65,6 +70,33 @@ class EscalationConsumer:
             "escalation consumer started",
             extra={"service_code": self.service_code, "queue": self.queue_name},
         )
+
+    async def _open_exchange(
+        self,
+        connection: AbstractConnection,
+    ) -> tuple[AbstractChannel, AbstractExchange]:
+        """Возвращает topic-exchange эскалаций, не переопределяя топологию ядра.
+
+        ``support.escalations`` объявляет ядро ``ai-runner`` — с аргументом
+        ``alternate-exchange``. Повторное объявление того же exchange без этого
+        аргумента брокер отклоняет (``PRECONDITION_FAILED``), поэтому существующий
+        exchange только проверяется passive-запросом, а объявляется лишь тогда,
+        когда его нет (чистый брокер, ядро ещё не поднималось).
+        """
+        channel = await connection.channel()
+        await channel.set_qos(prefetch_count=self._prefetch_count)
+        try:
+            return channel, await channel.get_exchange(self.exchange_name)
+        except ChannelNotFoundEntity:
+            # Пассивная проверка закрыла канал (404) — объявляем на новом.
+            channel = await connection.channel()
+            await channel.set_qos(prefetch_count=self._prefetch_count)
+            exchange = await channel.declare_exchange(self.exchange_name, ExchangeType.TOPIC, durable=True)
+            logger.info(
+                "escalation exchange declared",
+                extra={"service_code": self.service_code, "exchange": self.exchange_name},
+            )
+            return channel, exchange
 
     async def stop(self) -> None:
         """Закрывает соединение; очередь остаётся в брокере до следующего старта."""
