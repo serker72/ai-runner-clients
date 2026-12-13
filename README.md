@@ -12,10 +12,14 @@ libs/ai_runner_client/   # Общий SDK: настройки, JSON-логи, HT
 services/tg_universal_bot/
                          # Telegram-бот: aiogram-роутер, сессии в схеме tg_bot,
                          # топики операторов и идемпотентная обработка эскалаций
+services/web_chat_widget/
+                         # Веб-виджет: FastAPI + WebSocket, схема web_widget,
+                         # встроенный widget.js (Shadow DOM) и demo.html
+Dockerfile.migrate       # One-shot образ миграций всех схем (контейнер db_upgrade)
 scripts/init_db.sh       # Идемпотентное создание роли и БД ai_runner_clients (make init-db)
 tests/unit/              # Быстрые unit-тесты без внешних Postgres/RabbitMQ
 tests/integration/       # Интеграционные тесты на изолированном стеке (make test-integration)
-docker-compose.yml       # Профили tg / web / test, внешняя сеть runner_mesh, x-logging
+docker-compose.yml       # Профили tg / web / migrate, внешняя сеть runner_mesh, x-logging
 docs/design-plan.md      # Источник истины по этапам разработки
 ```
 
@@ -61,11 +65,20 @@ make init-db
 и каталог `migrations/` с ревизиями:
 
 ```bash
-```bash
 uv run ai-migrate <service_package> revision -m "message"   # новая ревизия
 uv run ai-migrate <service_package> upgrade head            # применить миграции
-make migrate-tg                                             # миграции схемы tg_bot
+make migrate-tg                                             # схема tg_bot, контур loc (.env)
+make migrate-web                                            # схема web_widget, контур loc (.env)
 ```
+
+### Разграничение контуров `loc` и `test`
+
+- `make migrate-tg` и `make migrate-web` предназначены **только** для рабочего контура `loc`:
+  `ai-migrate` читает `DATABASE_URL` из `.env` (переменные окружения процесса приоритетнее файла).
+- Тестовый контур описывается `.env.test` (`make env-test`). `make test-integration` зависит от
+  `init-db-test` (идемпотентное создание роли и БД по `.env.test`), а затем сам накатывает
+  миграции `tg_bot` и `web_widget` на тестовую БД, экспортируя переменные `.env.test` в окружение
+  процесса. Рабочая схема контура `loc` при этом не затрагивается.
 
 ## Docker Compose
 
@@ -73,13 +86,62 @@ make migrate-tg                                             # миграции �
 (например, `ai-runner-clients-loc`), логи — через `x-logging: &default-logging` (`driver: local`),
 сеть `runner_mesh` подключается как внешняя (`ai-runner-${PROJECT_ENVIRONMENT}_runner_mesh`).
 
+| Профиль | Сервисы |
+| --- | --- |
+| `tg` | `db_upgrade` → `tg-universal-bot` |
+| `web` | `db_upgrade` → `web-chat-widget` |
+| `migrate` | только `db_upgrade` |
+
+**Контейнер `db_upgrade`** — one-shot образ `Dockerfile.migrate` (`uv sync --frozen --no-dev
+--all-packages`, поэтому `ai-migrate` видит модели обоих сервисов). Он применяет
+`ai-migrate tg_universal_bot upgrade head && ai-migrate web_chat_widget upgrade head`
+и завершается; сервисы ждут его через `depends_on: condition: service_completed_successfully`.
+Поэтому `ai-migrate` больше не вызывается из entrypoint самих сервисов: миграции выполняются
+ровно один раз и одинаково для профилей `tg` и `web`.
+
 ```bash
-make up-tg   # профиль tg: сборка образа + миграции в entrypoint + запуск бота
-make down    # остановить профиль tg
+make up-tg      # профиль tg: db_upgrade + бот
+make up-web     # профиль web: db_upgrade + веб-виджет (127.0.0.1:${WEB_WIDGET_PORT:-8080})
+make migrate-up # только миграции: docker compose --profile migrate run --rm db_upgrade
+make down       # остановить все профили (down --remove-orphans)
 ```
 
-`tg-universal-bot` читает каскад `.env` → `services/tg_universal_bot/.env`, применяет
-`ai-migrate tg_universal_bot upgrade head` перед стартом и публикует JSON-логи в stdout.
+Сервисы читают каскад `.env` → `services/<service>/.env` и публикуют JSON-логи в stdout.
+Сервисный `.env` объявлен как `required: false`: без него контейнер стартует, но Pydantic
+завершит процесс с понятной ошибкой об отсутствующей переменной.
+
+## Веб-виджет чата (`web_chat_widget`)
+
+FastAPI-приложение обслуживает встроенный в сайт виджет и диалог с агентом:
+
+| Маршрут | Назначение |
+| --- | --- |
+| `GET /health` | готовность сервиса и признак `is_active` |
+| `GET /widget/config` | публичные поля конфига (`widget_title`, `accent_color`, тексты, `is_active`) с проверкой `Origin` по `allowed_origins` |
+| `GET /widget.js` | встраиваемый скрипт (Vanilla JS + Shadow DOM) |
+| `GET /demo` | локальная демо-страница для ручной проверки |
+| `WS /ws/chat?session_id=...` | история, сообщения посетителя, ответы ассистента и оператора |
+
+```bash
+cp services/web_chat_widget/.env.example services/web_chat_widget/.env  # SERVICE_CODE, DISPLAY_NAME, OPERATOR_TG_BOT_TOKEN
+make up-web
+# http://127.0.0.1:8080/demo
+```
+
+- `session_id` генерируется в браузере (`web:<uuid>`) и хранится в `localStorage`; история
+  переписки при открытии подтягивается из `web_widget.chat_messages`, автопереподключение
+  WebSocket восстанавливает диалог без перезагрузки страницы.
+- Пока сессия `ACTIVE`, сообщения уходят в `ai-runner` (`POST /api/v1/agents/{agent}/run`)
+  с `client_context = {"channel": "web", "service_code": ..., "page_url": ..., "full_name": ...}`.
+- При эскалации (`is_escalated = True`) сообщения посетителя пересылаются оператору через
+  `OperatorBridge`; ответы оператора и уведомление о возврате диалога приходят в WebSocket
+  (при закрытой вкладке — из истории при следующем открытии).
+- **Мосты к операторам** выбираются полем `operator_bridge`: `telegram` — супергруппа
+  с Forum Topics через служебный бот `OPERATOR_TG_BOT_TOKEN` (**отдельный** токен, иначе
+  `TelegramConflictError` с `tg_universal_bot`); `crm` и `none` — `NoOpBridge` с предупреждением
+  в лог (чистая точка подключения будущего CRM-моста: схема БД и маршруты не меняются).
+- Идемпотентность: повторный `EscalationEvent` с `escalation_id <= last_escalation_id`
+  подтверждается без создания нового топика; `last_escalation_id` сохраняется и после `release`.
 
 ## Тесты
 
@@ -96,8 +158,9 @@ Unit-тесты (`tests/unit/`) работают на фейках Telegram-шл
 `ai-runner`, параметры подключения берутся из `.env.test` (проект `ai-runner-clients-test`).
 
 ```bash
+```bash
 make env-test                # создать .env.test из .env (FORCE=1 — перезаписать)
-make test-integration        # применить миграции tg_bot и прогнать tests/integration
+make test-integration        # init-db-test + миграции tg_bot/web_widget по .env.test + tests/integration
 make test-integration-down   # остановить стек (down -v --remove-orphans)
 ```
 
@@ -106,8 +169,9 @@ make test-integration-down   # остановить стек (down -v --remove-o
   тестовыми заглушками; актуальные параметры тестового стенда правятся в `.env.test` вручную.
   Существующий `.env.test` не перезаписывается без `FORCE=1`.
 - `.env.test` в `.gitignore`.
-- `test-integration` останавливает стек проекта при любом выходе (в том числе при падении тестов);
-  отсутствие `tests/integration/test_*.py` не считается ошибкой.
+- `test-integration` зависит от `init-db-test`, накатывает миграции на тестовую БД и останавливает
+  стек проекта при любом выходе (в том числе при падении тестов); отсутствие
+  `tests/integration/test_*.py` не считается ошибкой.
 ```
 
 ## Наблюдаемость

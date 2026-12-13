@@ -1,0 +1,328 @@
+/*
+ * Встраиваемый виджет чата ai-runner.
+ *
+ * Подключение на сайте заказчика:
+ *   <script src="https://<widget-host>/widget.js" defer></script>
+ *
+ * Всё UI живёт в Shadow DOM (стили сайта не протекают внутрь и наоборот),
+ * session_id хранится в localStorage, транспорт — WebSocket с авто-переподключением.
+ */
+(function () {
+  "use strict";
+
+  var script = document.currentScript;
+  var baseUrl = (script && script.src ? new URL(script.src) : new URL(window.location.href)).origin;
+  var wsUrl = baseUrl.replace(/^http/, "ws") + "/ws/chat";
+  var STORAGE_KEY = "ai_runner_widget_session_id";
+
+  var config = null;
+  var socket = null;
+  var reconnectTimer = null;
+  var reconnectDelay = 1000;
+  var opened = false;
+  var unloading = false;
+  var welcomeShown = false;
+
+  var host = document.createElement("div");
+  host.setAttribute("data-ai-runner-widget", "");
+  var shadow = host.attachShadow({ mode: "open" });
+
+  shadow.innerHTML = [
+    "<style>",
+    ":host { all: initial; }",
+    "* { box-sizing: border-box; font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif; }",
+    ".launcher {",
+    "  position: fixed; right: 20px; bottom: 20px; width: 56px; height: 56px; border-radius: 50%;",
+    "  border: none; cursor: pointer; color: #fff; font-size: 24px; line-height: 1;",
+    "  background: var(--accent, #2563eb); box-shadow: 0 6px 20px rgba(0, 0, 0, .25); z-index: 2147483000;",
+    "}",
+    ".panel {",
+    "  position: fixed; right: 20px; bottom: 88px; width: 360px; max-width: calc(100vw - 32px);",
+    "  height: 520px; max-height: calc(100vh - 120px); display: flex; flex-direction: column;",
+    "  background: #fff; border-radius: 16px; overflow: hidden; z-index: 2147483000;",
+    "  box-shadow: 0 12px 40px rgba(0, 0, 0, .28);",
+    "}",
+    ".panel[hidden] { display: none; }",
+    ".header {",
+    "  display: flex; align-items: center; justify-content: space-between; gap: 8px;",
+    "  padding: 14px 16px; background: var(--accent, #2563eb); color: #fff; font-size: 15px; font-weight: 600;",
+    "}",
+    ".header button { background: transparent; border: none; color: inherit; font-size: 22px; cursor: pointer; }",
+    ".messages { flex: 1; overflow-y: auto; padding: 14px; background: #f6f7f9; display: flex; flex-direction: column; gap: 8px; }",
+    ".bubble { max-width: 84%; padding: 9px 12px; border-radius: 14px; font-size: 14px; line-height: 1.4; white-space: pre-wrap; word-wrap: break-word; }",
+    ".bubble.user { align-self: flex-end; background: var(--accent, #2563eb); color: #fff; border-bottom-right-radius: 4px; }",
+    ".bubble.assistant { align-self: flex-start; background: #fff; color: #111827; border: 1px solid #e5e7eb; border-bottom-left-radius: 4px; }",
+    ".bubble.operator { align-self: flex-start; background: #ecfdf5; color: #065f46; border: 1px solid #a7f3d0; border-bottom-left-radius: 4px; }",
+    ".bubble.system { align-self: center; background: #fef3c7; color: #92400e; font-size: 13px; text-align: center; }",
+    ".role { font-size: 11px; font-weight: 600; text-transform: uppercase; opacity: .7; margin-bottom: 2px; }",
+    ".status { padding: 0 14px; font-size: 12px; color: #6b7280; min-height: 16px; }",
+    ".composer { display: flex; gap: 8px; padding: 10px 12px 14px; background: #fff; }",
+    ".composer textarea {",
+    "  flex: 1; resize: none; max-height: 96px; padding: 9px 11px; font-size: 14px; color: #111827;",
+    "  border: 1px solid #d1d5db; border-radius: 10px; outline: none;",
+    "}",
+    ".composer textarea:disabled { background: #f3f4f6; }",
+    ".composer button {",
+    "  border: none; border-radius: 10px; padding: 0 16px; cursor: pointer; color: #fff;",
+    "  background: var(--accent, #2563eb); font-size: 14px; font-weight: 600;",
+    "}",
+    ".composer button:disabled { opacity: .5; cursor: not-allowed; }",
+    "</style>",
+    '<button class="launcher" type="button" aria-label="Открыть чат">💬</button>',
+    '<section class="panel" hidden>',
+    '  <div class="header"><span class="title">Онлайн-консультант</span>',
+    '    <button class="close" type="button" aria-label="Закрыть чат">×</button></div>',
+    '  <div class="messages" role="log" aria-live="polite"></div>',
+    '  <div class="status"></div>',
+    '  <form class="composer">',
+    '    <textarea rows="1" placeholder="Введите сообщение…" aria-label="Сообщение"></textarea>',
+    '    <button type="submit">Отправить</button>',
+    "  </form>",
+    "</section>",
+  ].join("\n");
+
+  var launcher = shadow.querySelector(".launcher");
+  var panel = shadow.querySelector(".panel");
+  var titleEl = shadow.querySelector(".title");
+  var messagesEl = shadow.querySelector(".messages");
+  var statusEl = shadow.querySelector(".status");
+  var form = shadow.querySelector(".composer");
+  var input = form.querySelector("textarea");
+  var submitButton = form.querySelector("button");
+  var closeButton = shadow.querySelector(".close");
+
+  function sessionId() {
+    var stored = null;
+    try {
+      stored = window.localStorage.getItem(STORAGE_KEY);
+    } catch (error) {
+      stored = null;
+    }
+    if (stored) {
+      return stored;
+    }
+    var generated = "web:" + (window.crypto && window.crypto.randomUUID
+      ? window.crypto.randomUUID()
+      : String(Date.now()) + "-" + Math.random().toString(16).slice(2));
+    try {
+      window.localStorage.setItem(STORAGE_KEY, generated);
+    } catch (error) {
+      /* приватный режим: живём с сессией в памяти вкладки */
+    }
+    return generated;
+  }
+
+  function setStatus(text) {
+    statusEl.textContent = text || "";
+  }
+
+  function scrollToBottom() {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function addBubble(role, text, options) {
+    if (!text) {
+      return null;
+    }
+    var wrapper = document.createElement("div");
+    wrapper.className = "bubble " + (role || "assistant");
+    if (options && options.label) {
+      var label = document.createElement("div");
+      label.className = "role";
+      label.textContent = options.label;
+      wrapper.appendChild(label);
+    }
+    var body = document.createElement("div");
+    body.textContent = text;
+    wrapper.appendChild(body);
+    messagesEl.appendChild(wrapper);
+    scrollToBottom();
+    return wrapper;
+  }
+
+  function renderMessage(frame) {
+    var role = frame.role === "operator" ? "operator" : frame.role;
+    addBubble(role, frame.content, { label: role === "operator" ? "Оператор" : "" });
+  }
+
+  function handleFrame(frame) {
+    if (!frame || typeof frame !== "object") {
+      return;
+    }
+    if (frame.type === "history") {
+      messagesEl.replaceChildren();
+      (frame.messages || []).forEach(renderMessage);
+      if (!frame.messages || !frame.messages.length) {
+        showWelcome();
+      }
+      if (frame.is_escalated) {
+        setStatus("Диалог ведёт оператор");
+      }
+      scrollToBottom();
+      return;
+    }
+    if (frame.type === "message") {
+      renderMessage(frame);
+      return;
+    }
+    if (frame.type === "notice") {
+      addBubble("system", frame.content, {});
+    }
+  }
+
+  function showWelcome() {
+    if (welcomeShown || !config) {
+      return;
+    }
+    welcomeShown = true;
+    addBubble("assistant", config.welcome_message, {});
+  }
+
+  function setComposerEnabled(enabled) {
+    input.disabled = !enabled;
+    submitButton.disabled = !enabled;
+  }
+
+  function applyConfig(data) {
+    config = data;
+    titleEl.textContent = data.widget_title || "Онлайн-консультант";
+    shadow.host.style.setProperty("--accent", data.accent_color || "#2563eb");
+    document.title = document.title || data.widget_title || "";
+    setComposerEnabled(Boolean(data.is_active));
+    if (!data.is_active) {
+      addBubble("system", data.maintenance_message, {});
+      setStatus("Чат временно недоступен");
+    }
+  }
+
+  function loadConfig() {
+    return fetch(baseUrl + "/widget/config", { headers: { Accept: "application/json" } })
+      .then(function (response) {
+        if (!response.ok) {
+          throw new Error("widget config request failed: " + response.status);
+        }
+        return response.json();
+      })
+      .then(applyConfig)
+      .catch(function () {
+        setStatus("Не удалось загрузить настройки чата");
+      });
+  }
+
+  function scheduleReconnect() {
+    if (unloading || reconnectTimer !== null) {
+      return;
+    }
+    setStatus("Переподключение…");
+    reconnectTimer = window.setTimeout(function () {
+      reconnectTimer = null;
+      connect();
+    }, reconnectDelay);
+    reconnectDelay = Math.min(reconnectDelay * 2, 15000);
+  }
+
+  function connect() {
+    if (socket && (socket.readyState === WebSocket.OPEN || socket.readyState === WebSocket.CONNECTING)) {
+      return;
+    }
+    var url = wsUrl + "?session_id=" + encodeURIComponent(sessionId());
+    url += "&page_url=" + encodeURIComponent(window.location.href);
+    socket = new WebSocket(url);
+
+    socket.addEventListener("open", function () {
+      reconnectDelay = 1000;
+      setStatus("");
+      setComposerEnabled(Boolean(!config || config.is_active));
+    });
+    socket.addEventListener("message", function (event) {
+      try {
+        handleFrame(JSON.parse(event.data));
+      } catch (error) {
+        /* игнорируем нечитаемые кадры */
+      }
+    });
+    socket.addEventListener("close", function () {
+      socket = null;
+      if (unloading) {
+        return;
+      }
+      setComposerEnabled(false);
+      scheduleReconnect();
+    });
+    socket.addEventListener("error", function () {
+      setStatus("Соединение потеряно");
+    });
+  }
+
+  function openPanel() {
+    if (opened) {
+      return;
+    }
+    opened = true;
+    panel.hidden = false;
+    launcher.hidden = true;
+    if (config) {
+      showWelcome();
+    }
+    var ready = config ? Promise.resolve() : loadConfig();
+    ready.then(function () {
+      connect();
+      input.focus();
+    });
+  }
+
+  function closePanel() {
+    opened = false;
+    panel.hidden = true;
+    launcher.hidden = false;
+  }
+
+  form.addEventListener("submit", function (event) {
+    event.preventDefault();
+    var text = input.value.trim();
+    if (!text) {
+      return;
+    }
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      setStatus("Нет соединения, подождите…");
+      return;
+    }
+    socket.send(JSON.stringify({ type: "message", text: text }));
+    input.value = "";
+    input.focus();
+  });
+
+  input.addEventListener("keydown", function (event) {
+    if (event.key === "Enter" && !event.shiftKey) {
+      event.preventDefault();
+      form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event("submit", { cancelable: true }));
+    }
+  });
+
+  launcher.addEventListener("click", openPanel);
+  closeButton.addEventListener("click", closePanel);
+
+  window.addEventListener("beforeunload", function () {
+    unloading = true;
+    if (reconnectTimer !== null) {
+      window.clearTimeout(reconnectTimer);
+      reconnectTimer = null;
+    }
+    if (socket) {
+      socket.close();
+      socket = null;
+    }
+  });
+
+  function mount() {
+    if (!host.isConnected) {
+      document.body.appendChild(host);
+    }
+  }
+
+  if (document.readyState === "loading") {
+    document.addEventListener("DOMContentLoaded", mount);
+  } else {
+    mount();
+  }
+})();

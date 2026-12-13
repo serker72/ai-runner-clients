@@ -14,7 +14,7 @@ TEST_ENV_FILE ?= .env.test
 TEST_COMPOSE := $(COMPOSE) -f $(COMPOSE_FILE) --env-file $(TEST_ENV_FILE)
 
 .PHONY: sync lint test env-test test-integration test-integration-down \
-	init-db init-db-test migrate-tg up-tg down
+	init-db init-db-test migrate-tg migrate-web migrate-up up-tg up-web down
 
 sync:
 	$(UV) sync --all-packages
@@ -34,27 +34,42 @@ init-db:
 init-db-test:
 	@ENV_FILE="$(TEST_ENV_FILE)" bash scripts/init_db.sh
 
+## Миграции только рабочего контура loc: параметры подключения берутся из .env.
+## Тестовый контур (.env.test) мигрируется внутри test-integration, поэтому
+## рабочая схема при прогоне интеграционных тестов не затрагивается.
 migrate-tg:
 	$(UV) run ai-migrate tg_universal_bot upgrade head
+
+migrate-web:
+	$(UV) run ai-migrate web_chat_widget upgrade head
+
+## Миграции всех клиентских схем в отдельном контейнере (профиль migrate).
+migrate-up:
+	$(COMPOSE) -f $(COMPOSE_FILE) --profile migrate run --rm db_upgrade
 
 up-tg:
 	$(COMPOSE) -f $(COMPOSE_FILE) --profile tg up -d --build tg-universal-bot
 
+up-web:
+	$(COMPOSE) -f $(COMPOSE_FILE) --profile web up -d --build web-chat-widget
+
 down:
-	$(COMPOSE) -f $(COMPOSE_FILE) --profile tg down --remove-orphans
+	$(COMPOSE) -f $(COMPOSE_FILE) --profile tg --profile web --profile migrate down --remove-orphans
 
 ## Создать .env.test из .env с подменой контура и паролей на change-me (FORCE=1 — перезаписать).
 env-test:
 	@FORCE="$${FORCE:-0}" bash scripts/make_env_test.sh "$(ENV_FILE)" "$(TEST_ENV_FILE)"
 
-## Применить миграции по .env.test и прогнать tests/integration; стек останавливается при выходе.
-test-integration:
+## Инициализация тестовой БД (init-db-test), затем миграции tg_bot и web_widget
+## по .env.test и прогон tests/integration; стек останавливается при выходе.
+test-integration: init-db-test
 	@set -e; \
 	cleanup() { echo "stopping stack"; $(TEST_COMPOSE) down -v --remove-orphans >/dev/null 2>&1 || true; }; \
 	trap cleanup EXIT INT TERM; \
 	set -a; . "./$(TEST_ENV_FILE)"; set +a; \
-	echo "applying tg_bot migrations to the test database"; \
+	echo "applying tg_bot and web_widget migrations to the test database"; \
 	$(UV) run ai-migrate tg_universal_bot upgrade head; \
+	$(UV) run ai-migrate web_chat_widget upgrade head; \
 	if ls tests/integration/test_*.py >/dev/null 2>&1; then \
 		$(UV) run pytest tests/integration -q; \
 	else \

@@ -1,6 +1,10 @@
 # Клиентские сервисы Data Plane. Профили:
-#   tg  — Telegram-бот (make up-tg)
-#   web — веб-виджет (следующий этап)
+#   tg      — Telegram-бот (make up-tg)
+#   web     — веб-виджет чата (make up-web)
+#   migrate — только one-shot контейнер db_upgrade (docker compose --profile migrate run --rm db_upgrade)
+# Миграции схем применяет контейнер db_upgrade; сервисы стартуют после его
+# успешного завершения (depends_on: service_completed_successfully), поэтому
+# ai-migrate больше не вызывается из entrypoint самих сервисов.
 name: ${PROJECT_NAME}-${PROJECT_ENVIRONMENT}
 
 x-logging: &default-logging
@@ -10,6 +14,23 @@ x-logging: &default-logging
     max-file: ${DOCKER_LOG_MAX_FILE:-5}
 
 services:
+  # One-shot миграции всех клиентских схем (tg_bot и web_widget).
+  # Входит в профили tg/web, поэтому `up` любого сервиса сначала приводит БД
+  # к head; отдельный профиль migrate позволяет накатить миграции без сервисов.
+  db_upgrade:
+    build:
+      context: .
+      dockerfile: Dockerfile.migrate
+    image: ${PROJECT_NAME}-migrate:${PROJECT_ENVIRONMENT}
+    profiles: ["tg", "web", "migrate"]
+    restart: "no"
+    env_file:
+      - .env
+    command: ["sh", "-c", "ai-migrate tg_universal_bot upgrade head && ai-migrate web_chat_widget upgrade head"]
+    logging: *default-logging
+    networks:
+      - runner_mesh
+
   tg-universal-bot:
     build:
       context: .
@@ -24,7 +45,33 @@ services:
       # его отсутствие валидируется Pydantic при старте процесса.
       - path: services/tg_universal_bot/.env
         required: false
-    entrypoint: ["sh", "-c", "ai-migrate tg_universal_bot upgrade head && exec python -m tg_universal_bot.main"]
+    entrypoint: ["sh", "-c", "exec python -m tg_universal_bot.main"]
+    depends_on:
+      db_upgrade:
+        condition: service_completed_successfully
+    networks:
+      - runner_mesh
+
+  web-chat-widget:
+    build:
+      context: .
+      dockerfile: services/web_chat_widget/Dockerfile
+    image: ${PROJECT_NAME}-web-chat-widget:${PROJECT_ENVIRONMENT}
+    profiles: ["web"]
+    restart: unless-stopped
+    logging: *default-logging
+    env_file:
+      - .env
+      # Секреты сервиса (SERVICE_CODE, DISPLAY_NAME, OPERATOR_TG_BOT_TOKEN)
+      # берутся из services/web_chat_widget/.env по образцу .env.example.
+      - path: services/web_chat_widget/.env
+        required: false
+    # Виджет и demo.html публикуются только на loopback хоста (снаружи — reverse-proxy).
+    ports:
+      - "127.0.0.1:${WEB_WIDGET_PORT:-8080}:8080"
+    depends_on:
+      db_upgrade:
+        condition: service_completed_successfully
     networks:
       - runner_mesh
 

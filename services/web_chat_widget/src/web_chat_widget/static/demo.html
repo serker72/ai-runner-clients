@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="ru">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Демо веб-виджета ai-runner</title>
+    <style>
+      /* Нарочито «агрессивные» стили сайта: виджет изолирован Shadow DOM
+         и не должен их наследовать. */
+      * {
+        font-family: "Comic Sans MS", cursive;
+        box-sizing: content-box;
+      }
+      body {
+        margin: 0;
+        padding: 32px;
+        background: #0f172a;
+        color: #e2e8f0;
+        line-height: 1.6;
+      }
+      main {
+        max-width: 760px;
+        margin: 0 auto;
+      }
+      h1 {
+        font-size: 26px;
+        margin-bottom: 4px;
+      }
+      h2 {
+        font-size: 18px;
+        margin-top: 28px;
+      }
+      code {
+        background: #1e293b;
+        padding: 2px 6px;
+        border-radius: 4px;
+        font-size: 13px;
+      }
+      button {
+        margin-top: 12px;
+        padding: 8px 16px;
+        border: none;
+        border-radius: 8px;
+        background: #38bdf8;
+        color: #0f172a;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      .note {
+        border-left: 3px solid #38bdf8;
+        padding-left: 12px;
+        color: #94a3b8;
+      }
+    </style>
+  </head>
+  <body>
+    <main>
+      <h1>Демо веб-виджета ai-runner</h1>
+      <p class="note">
+        Локальная страница для ручной проверки. Виджет подключается скриптом
+        <code>&lt;script src="/widget.js" defer&gt;&lt;/script&gt;</code>.
+      </p>
+
+      <h2>Сценарий 1. Обычный диалог</h2>
+      <p>
+        Откройте виджет в правом нижнем углу и отправьте сообщение. Ответ агента придёт
+        по WebSocket, а после перезагрузки страницы история восстановится из БД
+        (<code>web_widget.chat_messages</code>) — <code>session_id</code> хранится в
+        <code>localStorage</code>.
+      </p>
+
+      <h2>Сценарий 2. Эскалация оператору</h2>
+      <p>
+        Спросите агента о том, что требует оператора. В супергруппе операторов появится
+        новый Forum Topic с карточкой тикета; сообщения оператора придут в виджет,
+        а кнопка «Вернуть диалог боту» вернёт сессию ассистенту и пришлёт
+        <code>release_user_notice</code>.
+      </p>
+
+      <h2>Сценарий 3. Авто-переподключение</h2>
+      <p>
+        Остановите контейнер <code>web-chat-widget</code> (<code>docker compose stop web-chat-widget</code>),
+        отправьте сообщение — виджет покажет статус переподключения. Запустите контейнер
+        снова, соединение восстановится без перезагрузки страницы.
+      </p>
+
+      <h2>Сброс сессии</h2>
+      <p>
+        Кнопка ниже удаляет <code>session_id</code> из <code>localStorage</code>:
+        следующий диалог начнётся с пустой историей.
+      </p>
+      <button id="reset-session" type="button">Сбросить сессию</button>
+    </main>
+
+    <script>
+      document.getElementById("reset-session").addEventListener("click", function () {
+        window.localStorage.removeItem("ai_runner_widget_session_id");
+        window.location.reload();
+      });
+    </script>
+    <script src="/widget.js" defer></script>
+  </body>
+</html>
