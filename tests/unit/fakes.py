@@ -62,12 +62,25 @@ class FakeQueue:
         self.consumer = None
 
 
+class FakeDefaultExchange:
+    """Default exchange: публикация сразу в очередь по ``routing_key``."""
+
+    def __init__(self, channel: FakeChannel) -> None:
+        self._channel = channel
+        self.name = ""
+
+    async def publish(self, message: Any, routing_key: str = "", **kwargs: Any) -> None:
+        self._channel.published.append((message, routing_key))
+
+
 class FakeChannel:
     def __init__(self, connection: FakeConnection | None = None) -> None:
         self._connection = connection
         # exchange, объявленные именно на этом канале (видимость — как на брокере).
         self.exchanges: list[FakeExchange] = []
         self.queues: list[FakeQueue] = []
+        self.published: list[tuple[Any, str]] = []
+        self.default_exchange = FakeDefaultExchange(self)
         self.prefetch_count: int | None = None
         self.closed: bool = False
 

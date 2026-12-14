@@ -43,6 +43,7 @@ class DynamicConfigManager[T: BaseModel]:
         connect: ConnectFactory | None = None,
         register_attempts: int = 5,
         register_backoff_seconds: float = 1.0,
+        on_reloaded: Callable[[T], Awaitable[None]] | None = None,
     ) -> None:
         self.service_code = service_code
         self.display_name = display_name
@@ -50,6 +51,7 @@ class DynamicConfigManager[T: BaseModel]:
         self.is_active: bool = False
         self.config_version: int = 0
 
+        self._on_reloaded = on_reloaded
         self._client = client
         self._config_model = config_model
         self._rabbitmq_url = secret_value(rabbitmq_url)
@@ -105,7 +107,24 @@ class DynamicConfigManager[T: BaseModel]:
             "config reloaded",
             extra={"service_code": self.service_code, "config_version": self.config_version},
         )
+        await self._notify_reloaded(candidate)
         return candidate
+
+    async def _notify_reloaded(self, config: T) -> None:
+        """Вызывает сервисный хук после успешного применения конфига.
+
+        Ошибка хука не должна откатывать уже применённый конфиг и приводить
+        к повторной доставке сообщения из очереди.
+        """
+        if self._on_reloaded is None:
+            return
+        try:
+            await self._on_reloaded(config)
+        except Exception:
+            logger.exception(
+                "config reload hook failed",
+                extra={"service_code": self.service_code, "config_version": self.config_version},
+            )
 
     async def handle_update(self, event: ConfigUpdatedEvent) -> None:
         """Реакция на ``client.config_updated`` с дедупликацией по ``config_version``."""

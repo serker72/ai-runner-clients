@@ -2,6 +2,18 @@
 
 from ai_runner_client.config_manager import DynamicConfigManager
 from ai_runner_client.escalation_consumer import EscalationConsumer
+from ai_runner_client.escalation_release import (
+    EscalationReleaseOutcome,
+    EscalationReleaseUseCase,
+    ReleaseReason,
+)
+from ai_runner_client.escalation_timeout import (
+    EscalationTimeoutBroker,
+    EscalationTimeoutMessage,
+    EscalationTimer,
+    TimeoutSessionState,
+    decide_timeout_action,
+)
 from ai_runner_client.http_client import AiRunnerClient
 from ai_runner_client.logging import configure_logging
 from ai_runner_client.schemas import (
@@ -25,11 +37,19 @@ __all__ = [
     "DynamicConfigManager",
     "EscalationConsumer",
     "EscalationEvent",
+    "EscalationReleaseOutcome",
+    "EscalationReleaseUseCase",
+    "EscalationTimeoutBroker",
+    "EscalationTimeoutMessage",
+    "EscalationTimer",
+    "ReleaseReason",
     "RunRequest",
     "RunResponse",
     "SessionStatusResponse",
+    "TimeoutSessionState",
     "__version__",
     "configure_logging",
     "create_telegram_bot",
+    "decide_timeout_action",
     "secret_value",
 ]
