@@ -443,3 +443,52 @@ class WebWidgetConfig(BaseModel):
    - `test_web_widget.py`: сохранение истории сообщений, пересылка в `OperatorBridge` при `ESCALATED`, игнорирование чужих топиков в `TelegramForumBridge`, работа `on_operator_reply` / `on_operator_release`, `NoOpBridge` при выборе `crm` / `none`, **идемпотентность** (повторный `EscalationEvent` с тем же `escalation_id` не вызывает `bridge.open_ticket` повторно).
 2. Проверка скрипта и конфигурации Compose: `bash -n scripts/init_db.sh` и `docker compose --profile tg --profile web config` (при наличии `.env` или переменных) проходят без ошибок.
 3. `uv sync --all-packages`, `make lint` (`ruff` + `mypy`) и `make test` проходят без ошибок в едином корневом `.venv`.
+
+---
+
+## Шаг 7 (Этап 3). Режим `multi` и поагентные сессии в `tg_universal_bot` — **Запланирована**
+
+Доработать `services/tg_universal_bot`, чтобы:
+1. состояние сессии и эскалации хранилось отдельно для каждого агента пользователя (синхронно с сессиями `tg:<service_code>:<user_id>:<agent_slug>` в ядре `ai-runner`), а активная эскалация одного агента не блокировала переключение и диалог с другим;
+2. в меню выбора агентов в режиме `multi` выводились заполненные описания (`AgentOption.description`), а кнопка текущего выбранного агента отмечалась префиксом `✅ `.
+
+### 7.1. Разделение модели сессий по агентам (`models.py`, `repository.py`, Alembic)
+1. **Разделить хранение выбранного агента и поагентного состояния:**
+   - В `UserSession` оставить привязку пользователя к текущему активному агенту (`user_id`, `active_agent`).
+   - Вынести поагентное состояние в отдельную таблицу `UserAgentSession` с уникальным ограничением по `(user_id, agent_name)` и уникальным полем `session_id` (`tg:<service_code>:<user_id>:<agent_slug>`).
+   - Перенести в `UserAgentSession` поля: `session_id`, `is_escalated`, `topic_id`, `last_escalation_id`, `escalation_activity_at`, `escalation_expires_at`, `cancel_message_id`.
+2. **Обновить методы репозитория (`repository.py`):**
+   - Перевести `build_release_statement`, `release_if_escalated`, `find_by_session_id`, `set_escalated`, `touch_escalation_activity`, `list_escalated` и сохранение/очистку `cancel_message_id` на работу с `UserAgentSession` по `session_id`.
+   - Атомарный CTE-запрос в `release_if_escalated`, консьюмер TTL-таймаутов и возврат диалога оператором должны изменять статус строго в рамках конкретной записи `UserAgentSession`, не затрагивая остальные сессии пользователя.
+3. **Миграция Alembic:**
+   - Сгенерировать ревизию через `autogenerate`, проверить её вручную и применить `upgrade head` к локальной БД.
+
+### 7.2. Переключение агентов во время эскалации и маршрутизация сообщений (`handlers/user.py`)
+1. **Снять блокировку переключения агента при эскалации:**
+   - Убрать проверку `if session.is_escalated:` в callback-обработчике выбора агента (`agent:<agent_name>`), чтобы пользователь мог в любой момент переключиться на другого специалиста из меню.
+   - При нажатии на кнопку агента:
+     - обновить `active_agent` в `UserSession` и при необходимости создать запись `UserAgentSession` для выбранного агента;
+     - обновить inline-клавиатуру сообщения с меню (`edit_message_reply_markup`), перенеся отметку `✅ ` на кнопку нового активного агента;
+     - отправить пользователю короткое подтверждение смены специалиста (например, `✅ Активный ассистент: {title}`).
+2. **Маршрутизация входящих сообщений и `/start`:**
+   - При получении текстового сообщения от пользователя загружать `UserAgentSession` для текущего `session.active_agent` и проверять `is_escalated` (а также ленивую проверку просрочки `escalation_expires_at <= now`) только для этого агента:
+     - если активный агент в статусе `ACTIVE` — отправлять запрос в `ai-runner` с его `session_id`;
+     - если активный агент в статусе `ESCALATED` — пересылать сообщение в его тикет в группе операторов.
+   - В обработчике `/start`: если текущая сессия `session.active_agent` находится в статусе эскалации, освободить её через `EscalationReleaseUseCase.release(session_id, reason="user_cancel")` (с закрытием карточки/топика в группе операторов и снятием кнопки отмены), после чего показать меню выбора агентов.
+
+### 7.3. Меню выбора агентов с описаниями и отметкой активного (`handlers/user.py`, `aiogram_gateway.py`, `formatting.py`)
+1. **Вывод `AgentOption.description` в тексте меню:**
+   - При формировании текста меню в режиме `multi` проверить, есть ли среди `config.available_agents` хотя бы один агент с непустым `description` (`agent.description and agent.description.strip()`).
+   - Если такие описания есть, добавить в текст сообщения список строк:
+     `• <b>{escape_html(agent.title)}</b> — {escape_html(agent.description.strip())}`
+     (с обязательным HTML-экранированием `title` и `description` под `ParseMode.HTML`).
+   - Если `description` не заполнено ни у одного агента, сохранять текущий компактный формат сообщения без лишних пустых строк.
+2. **Индикация активного агента на inline-кнопке:**
+   - Передавать `active_agent` в конструктор inline-клавиатуры (`aiogram_gateway.py`) и для кнопки текущего выбранного агента добавлять префикс `✅ ` (например, `✅ Dental Support`).
+
+### 7.4. Тесты и проверка
+1. Добавить unit-тесты на:
+   - переключение в режиме `multi` между эскалированным агентом A (`Support Escalator`) и свободным агентом B (`Dental Support`): сообщения для B уходят в `ai-runner` и не попадают в группу операторов, а после обратного переключения на A сообщения снова пересылаются в открытый тикет агента A;
+   - изоляцию освобождения сессии: закрытие тикета агента A (оператором, кнопкой отмены, `/start` или по TTL-таймауту) не меняет состояние сессии агента B;
+   - рендер меню выбора агентов в режиме `multi`: с заполненными `description` (включая экранирование HTML-символов), без `description` у всех агентов, а также наличие префикса `✅ ` на кнопке активного агента при `/start` и после переключения по callback.
+2. Прогнать `make lint` и `make test`.
