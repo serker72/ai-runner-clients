@@ -3,17 +3,31 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import Any
+from datetime import UTC, datetime
+from typing import TYPE_CHECKING, Any
 
 import httpx
 
+from ai_runner_client.escalation_release import ReleaseReason
 from tg_universal_bot.bot_config import AgentOption, TelegramBotConfig, agent_slug
 from tg_universal_bot.formatting import format_user_message
 from tg_universal_bot.ports import AgentRunner, ConfigProvider, TelegramGateway
 from tg_universal_bot.repository import SessionRepository, SessionSnapshot
 
+if TYPE_CHECKING:
+    from tg_universal_bot.release import SessionReleaser
+
 logger = logging.getLogger(__name__)
+
+#: Префикс ``callback_data`` кнопки отмены вызова оператора.
+CANCEL_CALLBACK_PREFIX = "cancel:"
+
+
+def cancel_callback_data(session_id: str) -> str:
+    """``callback_data`` кнопки «Вернуться к ассистенту»."""
+    return f"{CANCEL_CALLBACK_PREFIX}{session_id}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -42,12 +56,16 @@ class UserHandlers:
         ai_runner: AgentRunner,
         gateway: TelegramGateway,
         service_code: str,
+        releaser: SessionReleaser | None = None,
+        clock: Callable[[], datetime] | None = None,
     ) -> None:
         self._config_manager = config_manager
         self._repository = repository
         self._ai_runner = ai_runner
         self._gateway = gateway
         self._service_code = service_code
+        self._releaser = releaser
+        self._clock = clock or (lambda: datetime.now(UTC))
 
     @property
     def config(self) -> TelegramBotConfig:
@@ -55,19 +73,19 @@ class UserHandlers:
         return self._config_manager.current_config or TelegramBotConfig()
 
     async def on_start(self, ctx: UserContext) -> None:
-        """``/start``: приветствие либо клавиатура выбора агента."""
+        """``/start``: приветствие либо клавиатура выбора агента.
+
+        Если диалог всё ещё висит в эскалации, ``/start`` трактуется как явный
+        отказ от ожидания оператора: тикет закрывается, сессия возвращается ИИ.
+        """
         config = self.config
         if not self._config_manager.is_active:
             await self._gateway.send_text(ctx.chat_id, config.maintenance_message)
             return
+        # Эскалацию снимаем ДО создания/обновления сессии: иначе кнопка и карточка
+        # тикета останутся висеть, а topic_id будет уже потерян.
+        await self._release_active_escalation(ctx)
         session = await self._get_or_create(ctx, config)
-        if session.is_escalated:
-            logger.info(
-                "dialog is escalated, /start answered by operator notice",
-                extra={"session_id": session.session_id, "service_code": self._service_code},
-            )
-            await self._gateway.send_text(ctx.chat_id, config.escalation_user_notice)
-            return
         if config.mode == "multi":
             await self._send_agent_choice(ctx, session.active_agent)
             return
@@ -105,8 +123,12 @@ class UserHandlers:
         session = await self._get_or_create(ctx, config)
 
         if session.is_escalated:
-            await self._forward_to_operator(session.chat_id, session.topic_id, text, config)
-            return
+            if await self._release_if_expired(session):
+                refreshed = await self._repository.get_session_by_session_id(session.session_id)
+                session = refreshed or session
+            if session.is_escalated:
+                await self._forward_to_operator(session.chat_id, session.topic_id, text, config)
+                return
 
         await self._gateway.send_typing(ctx.chat_id)
         try:
@@ -132,7 +154,72 @@ class UserHandlers:
                 "session escalated by ai-runner",
                 extra={"session_id": session.session_id, "agent": response.agent},
             )
-            await self._gateway.send_text(ctx.chat_id, config.escalation_user_notice)
+            await self._send_escalation_notice(ctx.chat_id, session.session_id, config)
+
+    async def on_user_cancel(self, ctx: UserContext, *, message_id: int | None = None) -> bool:
+        """Отмена ожидания оператора по кнопке «Вернуться к ассистенту»."""
+        config = self.config
+        if not config.allow_user_cancel_escalation:
+            logger.info(
+                "user cancel is disabled by config",
+                extra={"service_code": self._service_code, "user_id": ctx.user_id},
+            )
+            return False
+        session = await self._get_or_create(ctx, config)
+        if not session.is_escalated:
+            return False
+        if message_id is not None and session.cancel_message_id != message_id:
+            # Клавиатуру снимает notifier при release — ему нужен актуальный message_id.
+            await self._repository.set_cancel_message_id(session.session_id, message_id)
+        outcome = await self._release(session.session_id, "user_cancel")
+        return outcome
+
+    async def _send_escalation_notice(self, chat_id: int, session_id: str, config: TelegramBotConfig) -> None:
+        """Уведомление о переводе на оператора; при включённой опции — с кнопкой отмены."""
+        if not config.allow_user_cancel_escalation:
+            await self._gateway.send_text(chat_id, config.escalation_user_notice)
+            return
+        message_id = await self._gateway.send_cancel_choice(
+            chat_id,
+            config.escalation_user_notice,
+            callback_data=cancel_callback_data(session_id),
+        )
+        # Запоминаем сообщение с кнопкой: при release клавиатуру нужно снять.
+        await self._repository.set_cancel_message_id(session_id, message_id)
+
+    async def _release_active_escalation(self, ctx: UserContext) -> None:
+        """Снимает активную эскалацию пользователя до пересоздания сессии."""
+        session = await self._repository.get_session_by_user_id(ctx.user_id)
+        if session is None or not session.is_escalated:
+            return
+        logger.info(
+            "dialog is escalated, /start resets escalation",
+            extra={"session_id": session.session_id, "service_code": self._service_code},
+        )
+        await self._release(session.session_id, "user_cancel")
+
+    async def _release(self, session_id: str, reason: ReleaseReason) -> bool:
+        """Освобождает сессию через общий юзкейс (``True`` — сделано этим вызовом)."""
+        if self._releaser is None:  # pragma: no cover - зависит от wiring в main.py
+            logger.warning("releaser is not configured", extra={"service_code": self._service_code})
+            return False
+        outcome = await self._releaser.release(session_id, reason)
+        return outcome.released
+
+    async def _release_if_expired(self, session: SessionSnapshot) -> bool:
+        """Ленивая страховка: освобождает сессию, если срок автовозврата уже истёк."""
+        expires_at = session.escalation_expires_at
+        if expires_at is None or expires_at > self._clock():
+            return False
+        logger.info(
+            "expired escalation released on incoming message",
+            extra={
+                "service_code": self._service_code,
+                "session_id": session.session_id,
+                "escalation_id": session.last_escalation_id,
+            },
+        )
+        return await self._release(session.session_id, "timeout")
 
     async def _forward_to_operator(
         self,
@@ -148,7 +235,8 @@ class UserHandlers:
         await self._gateway.send_html(
             config.operator_chat_id,
             format_user_message(text),
-            thread_id=topic_id,
+            # В едином чате ``topic_id`` — id карточки, а не ``message_thread_id``.
+            thread_id=topic_id if config.use_forum_topics else None,
         )
 
     async def _send_agent_choice(self, ctx: UserContext, selected: str) -> None:

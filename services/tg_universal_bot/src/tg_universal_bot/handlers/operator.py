@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import logging
-from typing import Any
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any
 
-import httpx
-
+from ai_runner_client.escalation_timeout import EscalationTimer
 from ai_runner_client.schemas import EscalationEvent
 from tg_universal_bot.bot_config import TelegramBotConfig
 from tg_universal_bot.formatting import (
@@ -17,6 +17,9 @@ from tg_universal_bot.formatting import (
 )
 from tg_universal_bot.ports import AgentRunner, ConfigProvider, TelegramGateway
 from tg_universal_bot.repository import SessionRepository
+
+if TYPE_CHECKING:
+    from tg_universal_bot.release import SessionReleaser
 
 logger = logging.getLogger(__name__)
 
@@ -40,12 +43,18 @@ class OperatorHandlers:
         ai_runner: AgentRunner,
         gateway: TelegramGateway,
         service_code: str,
+        releaser: SessionReleaser | None = None,
+        timer: EscalationTimer | None = None,
+        timeout_minutes: Callable[[], int | None] | None = None,
     ) -> None:
         self._config_manager = config_manager
         self._repository = repository
         self._ai_runner = ai_runner
         self._gateway = gateway
         self._service_code = service_code
+        self._releaser = releaser
+        self._timer = timer
+        self._timeout_minutes = timeout_minutes or (lambda: None)
 
     @property
     def config(self) -> TelegramBotConfig:
@@ -79,22 +88,33 @@ class OperatorHandlers:
                 event.session_id,
                 topic_id=None,
                 escalation_id=event.escalation_id,
+                timeout_minutes=self._timeout_minutes(),
             )
             return
 
-        topic_id = await self._resolve_topic(config, event, session.is_escalated, session.topic_id, user_name)
-        await self._gateway.send_card(
+        thread_id = await self._resolve_topic(config, event, session.is_escalated, session.topic_id, user_name)
+        card_message_id = await self._gateway.send_card(
             config.operator_chat_id,
             format_escalation_card(event, user_name=user_name, username=username),
-            thread_id=topic_id,
+            thread_id=thread_id,
             callback_text=RELEASE_BUTTON_TEXT,
             callback_data=release_callback_data(event.session_id),
         )
-        await self._repository.mark_escalated(
+        # В режиме единого чата роль ``topic_id`` играет ``message_id`` карточки:
+        # именно её редактирует closer при закрытии тикета системой.
+        topic_id = thread_id if config.use_forum_topics else card_message_id
+        expires_at = await self._repository.mark_escalated(
             event.session_id,
             topic_id=topic_id,
             escalation_id=event.escalation_id,
+            timeout_minutes=self._timeout_minutes(),
         )
+        if expires_at is not None and self._timer is not None:
+            await self._timer.schedule(
+                session_id=event.session_id,
+                escalation_id=event.escalation_id,
+                expected_expires_at=expires_at,
+            )
         logger.info(
             "escalation ticket created",
             extra={
@@ -111,6 +131,17 @@ class OperatorHandlers:
             logger.debug("operator message in foreign topic ignored", extra={"escalation_id": None})
             return False
         await self._gateway.send_html(session.chat_id, format_operator_message(text))
+        # Ответ оператора — признак активности: продлеваем ожидание и переставляем таймер.
+        expires_at = await self._repository.touch_escalation(
+            session.session_id,
+            timeout_minutes=self._timeout_minutes(),
+        )
+        if expires_at is not None and self._timer is not None:
+            await self._timer.schedule(
+                session_id=session.session_id,
+                escalation_id=session.last_escalation_id,
+                expected_expires_at=expires_at,
+            )
         return True
 
     async def on_release(
@@ -125,37 +156,30 @@ class OperatorHandlers:
         if session is None:
             logger.warning("release for unknown session ignored", extra={"session_id": session_id})
             return False
+        if self._releaser is None:  # pragma: no cover - зависит от wiring в main.py
+            logger.warning("releaser is not configured", extra={"service_code": self._service_code})
+            return False
 
         config = self.config
-        try:
-            await self._ai_runner.release_session(session.session_id)
-        except httpx.HTTPError:
-            logger.exception("ai-runner session release failed", extra={"session_id": session.session_id})
+        outcome = await self._releaser.release(session.session_id, "operator")
+        if outcome.status == "core_failed":
             if callback_query_id is not None:
                 await self._gateway.answer_callback(callback_query_id, "Не удалось вернуть диалог. Попробуйте ещё раз.")
             return False
+        if not outcome.released:
+            # Сессию уже освободили отмена пользователя или таймаут — карточку не перезаписываем.
+            if callback_query_id is not None:
+                await self._gateway.answer_callback(callback_query_id, "Диалог уже возвращён ассистенту")
+            return False
 
-        await self._repository.clear_escalation(session.session_id)
-
-        if config.operator_chat_id is not None and session.topic_id is not None:
-            await self._gateway.close_topic(config.operator_chat_id, session.topic_id)
-            if message_id is not None:
-                await self._gateway.edit_card(
-                    config.operator_chat_id,
-                    message_id,
-                    format_release_card(session.last_escalation_id),
-                )
-        await self._gateway.send_text(session.chat_id, config.release_user_notice)
+        if config.operator_chat_id is not None and message_id is not None:
+            await self._gateway.edit_card(
+                config.operator_chat_id,
+                message_id,
+                format_release_card(outcome.escalation_id),
+            )
         if callback_query_id is not None:
             await self._gateway.answer_callback(callback_query_id, "Диалог возвращён боту")
-        logger.info(
-            "session released back to ai",
-            extra={
-                "session_id": session.session_id,
-                "escalation_id": session.last_escalation_id,
-                "service_code": self._service_code,
-            },
-        )
         return True
 
     async def _resolve_topic(
@@ -166,7 +190,7 @@ class OperatorHandlers:
         existing_topic_id: int | None,
         user_name: str,
     ) -> int | None:
-        if existing_topic_id is not None and is_escalated:
+        if existing_topic_id is not None and is_escalated and config.use_forum_topics:
             return existing_topic_id
         if not config.use_forum_topics:
             return None

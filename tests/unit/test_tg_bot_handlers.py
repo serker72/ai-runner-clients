@@ -4,23 +4,27 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
 
+from ai_runner_client.escalation_release import EscalationReleaseOutcome
+from ai_runner_client.escalation_timeout import EscalationTimeoutMessage, TimeoutSessionState
 from ai_runner_client.schemas import EscalationEvent, RunResponse, SessionStatusResponse
 from tg_universal_bot.bot_config import AgentOption, TelegramBotConfig
-from tg_universal_bot.formatting import escape_html, split_text
+from tg_universal_bot.formatting import escape_html, format_system_closed_card, split_text
 from tg_universal_bot.handlers.operator import OperatorHandlers, release_callback_data
-from tg_universal_bot.handlers.user import UserContext, UserHandlers, build_session_id
-from tg_universal_bot.repository import SessionSnapshot
+from tg_universal_bot.handlers.user import UserContext, UserHandlers, build_session_id, cancel_callback_data
+from tg_universal_bot.release import EscalationTimeoutHandler, create_release_use_case
+from tg_universal_bot.repository import SessionSnapshot, escalation_deadline
 
 SERVICE_CODE = "tg_test_bot"
 OPERATOR_CHAT_ID = -1001234567890
 USER_ID = 42
 CHAT_ID = 42
 SESSION_ID = build_session_id(SERVICE_CODE, USER_ID, "Dental Support")
+NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 
 
 # --- Фейки инфраструктуры -------------------------------------------------
@@ -48,6 +52,7 @@ class SentCard:
     thread_id: int | None
     callback_text: str
     callback_data: str
+    message_id: int = 0
 
 
 class FakeGateway:
@@ -60,7 +65,10 @@ class FakeGateway:
         self.topics: list[tuple[int, str]] = []
         self.cards: list[SentCard] = []
         self.agent_choices: list[tuple[int, list[AgentOption], str]] = []
+        self.cancel_choices: list[tuple[int, str, str]] = []
+        self.cleared_keyboards: list[tuple[int, int]] = []
         self.edited: list[tuple[int, int, str]] = []
+        self.closed_cards: list[tuple[int, int, str]] = []
         self.closed_topics: list[tuple[int, int]] = []
         self.answers: list[tuple[str, str]] = []
         self._next_message_id = 700
@@ -91,6 +99,14 @@ class FakeGateway:
         self._next_message_id += 1
         return self._next_message_id
 
+    async def send_cancel_choice(self, chat_id: int, text: str, *, callback_data: str) -> int:
+        self.cancel_choices.append((chat_id, text, callback_data))
+        self._next_message_id += 1
+        return self._next_message_id
+
+    async def clear_keyboard(self, chat_id: int, message_id: int) -> None:
+        self.cleared_keyboards.append((chat_id, message_id))
+
     async def create_topic(self, chat_id: int, name: str) -> int | None:
         self.topics.append((chat_id, name))
         self._next_topic_id += 1
@@ -112,6 +128,7 @@ class FakeGateway:
                 thread_id=thread_id,
                 callback_text=callback_text,
                 callback_data=callback_data,
+                message_id=self._next_message_id + 1,
             )
         )
         self._next_message_id += 1
@@ -119,6 +136,9 @@ class FakeGateway:
 
     async def edit_card(self, chat_id: int, message_id: int, text: str) -> None:
         self.edited.append((chat_id, message_id, text))
+
+    async def close_card(self, chat_id: int, message_id: int, text: str) -> None:
+        self.closed_cards.append((chat_id, message_id, text))
 
     async def close_topic(self, chat_id: int, thread_id: int) -> None:
         self.closed_topics.append((chat_id, thread_id))
@@ -173,6 +193,9 @@ class FakeSessionRepository:
     def __init__(self) -> None:
         self._by_user: dict[int, SessionSnapshot] = {}
         self.mark_calls: list[tuple[str, int | None, int]] = []
+        self.release_calls: list[str] = []
+        self.touch_calls: list[tuple[str, int | None]] = []
+        self.expires_calls: list[tuple[str, datetime | None]] = []
 
     async def get_or_create_session(
         self,
@@ -202,6 +225,12 @@ class FakeSessionRepository:
     async def get_session_by_session_id(self, session_id: str) -> SessionSnapshot | None:
         return next((row for row in self._by_user.values() if row.session_id == session_id), None)
 
+    async def get_session_by_user_id(self, user_id: int) -> SessionSnapshot | None:
+        return self._by_user.get(user_id)
+
+    async def set_cancel_message_id(self, session_id: str, message_id: int | None) -> None:
+        self._update(session_id, cancel_message_id=message_id)
+
     async def get_session_by_topic_id(self, topic_id: int) -> SessionSnapshot | None:
         return next((row for row in self._by_user.values() if row.topic_id == topic_id), None)
 
@@ -213,19 +242,94 @@ class FakeSessionRepository:
     async def set_escalated(self, session_id: str, *, is_escalated: bool) -> None:
         self._update(session_id, is_escalated=is_escalated)
 
-    async def mark_escalated(self, session_id: str, *, topic_id: int | None, escalation_id: int) -> None:
+    async def mark_escalated(
+        self,
+        session_id: str,
+        *,
+        topic_id: int | None,
+        escalation_id: int,
+        timeout_minutes: int | None = None,
+    ) -> datetime | None:
         self.mark_calls.append((session_id, topic_id, escalation_id))
         row = self._find(session_id)
         last = row.last_escalation_id
+        now = datetime.now(UTC)
+        expires_at = escalation_deadline(now, timeout_minutes)
         self._update(
             session_id,
             is_escalated=True,
             topic_id=topic_id,
             last_escalation_id=escalation_id if last is None or escalation_id >= last else last,
+            escalation_activity_at=now,
+            escalation_expires_at=expires_at,
         )
+        return expires_at
 
     async def clear_escalation(self, session_id: str) -> None:
-        self._update(session_id, is_escalated=False, topic_id=None)
+        self._update(
+            session_id,
+            is_escalated=False,
+            topic_id=None,
+            escalation_activity_at=None,
+            escalation_expires_at=None,
+        )
+
+    async def touch_escalation(self, session_id: str, *, timeout_minutes: int | None) -> datetime | None:
+        self.touch_calls.append((session_id, timeout_minutes))
+        row = self.get_session_by_session_id_sync(session_id)
+        if row is None or not row.is_escalated:
+            return None
+        now = datetime.now(UTC)
+        expires_at = escalation_deadline(now, timeout_minutes)
+        self._update(session_id, escalation_activity_at=now, escalation_expires_at=expires_at)
+        return expires_at
+
+    async def set_escalation_expires_at(self, session_id: str, expires_at: datetime | None) -> None:
+        self.expires_calls.append((session_id, expires_at))
+        self._update(session_id, escalation_expires_at=expires_at)
+
+    async def get_timeout_state(self, session_id: str) -> TimeoutSessionState | None:
+        row = self.get_session_by_session_id_sync(session_id)
+        if row is None:
+            return None
+        return TimeoutSessionState(
+            is_escalated=row.is_escalated,
+            escalation_id=row.last_escalation_id,
+            escalation_expires_at=row.escalation_expires_at,
+        )
+
+    async def get_escalated_sessions(self, *, service_code: str | None = None) -> list[SessionSnapshot]:
+        return [
+            row
+            for row in self._by_user.values()
+            if row.is_escalated and (service_code is None or row.service_code == service_code)
+        ]
+
+    async def release_if_escalated(self, session_id: str) -> EscalationReleaseOutcome | None:
+        row = self.get_session_by_session_id_sync(session_id)
+        if row is None or not row.is_escalated:
+            return None
+        self.release_calls.append(session_id)
+        self._update(
+            session_id,
+            is_escalated=False,
+            topic_id=None,
+            escalation_activity_at=None,
+            escalation_expires_at=None,
+        )
+        return EscalationReleaseOutcome(
+            status="released",
+            session_id=session_id,
+            external_thread_id=str(row.topic_id) if row.topic_id is not None else None,
+            escalation_id=row.last_escalation_id,
+        )
+
+    def get_session_by_session_id_sync(self, session_id: str) -> SessionSnapshot | None:
+        return next((row for row in self._by_user.values() if row.session_id == session_id), None)
+
+    def force_activity_at(self, session_id: str, value: datetime | None) -> None:
+        """Тестовая правка точки отсчёта TTL (в продакшене её меняет только ответ оператора)."""
+        self._update(session_id, escalation_activity_at=value)
 
     def _find(self, session_id: str) -> SessionSnapshot:
         row = next((row for row in self._by_user.values() if row.session_id == session_id), None)
@@ -249,6 +353,23 @@ class BotFixture:
     ai_runner: FakeAgentRunner
     config_manager: FakeConfigManager
     context: UserContext
+    timer: FakeTimer
+
+
+class FakeTimer:
+    """Фейк ``EscalationTimer``: запоминает запланированные сроки автовозврата."""
+
+    def __init__(self) -> None:
+        self.scheduled: list[tuple[str, int | None, datetime]] = []
+
+    async def schedule(
+        self,
+        *,
+        session_id: str,
+        escalation_id: int | None,
+        expected_expires_at: datetime,
+    ) -> None:
+        self.scheduled.append((session_id, escalation_id, expected_expires_at))
 
 
 def make_config(**overrides: Any) -> TelegramBotConfig:
@@ -267,23 +388,36 @@ def make_fixture(
     is_active: bool = True,
     response: RunResponse | None = None,
 ) -> BotFixture:
-    config_manager = FakeConfigManager(config or make_config(), is_active=is_active)
+    current_config = config or make_config()
+    config_manager = FakeConfigManager(current_config, is_active=is_active)
     repository = FakeSessionRepository()
     gateway = FakeGateway()
     ai_runner = FakeAgentRunner(response)
+    timer = FakeTimer()
+    releaser = create_release_use_case(
+        config=config_manager,  # type: ignore[arg-type]
+        repository=repository,  # type: ignore[arg-type]
+        ai_runner=ai_runner,
+        gateway=gateway,  # type: ignore[arg-type]
+        service_code=SERVICE_CODE,
+    )
     user_handlers = UserHandlers(
         config_manager=config_manager,
-        repository=repository,
+        repository=repository,  # type: ignore[arg-type]
         ai_runner=ai_runner,
-        gateway=gateway,
+        gateway=gateway,  # type: ignore[arg-type]
         service_code=SERVICE_CODE,
+        releaser=releaser,
     )
     operator_handlers = OperatorHandlers(
         config_manager=config_manager,
-        repository=repository,
+        repository=repository,  # type: ignore[arg-type]
         ai_runner=ai_runner,
-        gateway=gateway,
+        gateway=gateway,  # type: ignore[arg-type]
         service_code=SERVICE_CODE,
+        releaser=releaser,
+        timer=timer,
+        timeout_minutes=lambda: current_config.escalation_timeout_minutes,
     )
     context = UserContext(
         user_id=USER_ID,
@@ -299,6 +433,7 @@ def make_fixture(
         ai_runner=ai_runner,
         config_manager=config_manager,
         context=context,
+        timer=timer,
     )
 
 
@@ -309,6 +444,37 @@ async def open_session(fixture: BotFixture) -> SessionSnapshot:
         service_code=SERVICE_CODE,
         default_agent="Dental Support",
         session_id=SESSION_ID,
+    )
+
+
+def make_timeout_message(
+    *,
+    escalation_id: int = 7,
+    expected_expires_at: datetime | None = None,
+) -> EscalationTimeoutMessage:
+    """Тело «созревшего» таймера из рабочей очереди."""
+    return EscalationTimeoutMessage(
+        session_id=SESSION_ID,
+        service_code=SERVICE_CODE,
+        escalation_id=escalation_id,
+        expected_expires_at=expected_expires_at or datetime.now(UTC) - timedelta(minutes=1),
+    )
+
+
+def make_timeout_handler(fixture: BotFixture) -> EscalationTimeoutHandler:
+    """Собирает обработчик таймаутов поверх фейков фикстуры."""
+    releaser = create_release_use_case(
+        config=fixture.config_manager,  # type: ignore[arg-type]
+        repository=fixture.repository,  # type: ignore[arg-type]
+        ai_runner=fixture.ai_runner,
+        gateway=fixture.gateway,  # type: ignore[arg-type]
+        service_code=SERVICE_CODE,
+    )
+    return EscalationTimeoutHandler(
+        repository=fixture.repository,  # type: ignore[arg-type]
+        timer=fixture.timer,
+        releaser=releaser,
+        service_code=SERVICE_CODE,
     )
 
 
@@ -568,3 +734,329 @@ def test_split_text_respects_limit() -> None:
 
 def test_escape_html_neutralizes_markup() -> None:
     assert escape_html("<script>") == "&lt;script&gt;"
+
+
+# --- Отмена пользователем и автовозврат по таймауту ----------------------
+
+
+async def test_escalation_notice_offers_cancel_button() -> None:
+    fixture = make_fixture(
+        response=RunResponse(
+            agent="Dental Support",
+            output="Подключаю оператора",
+            session_status="escalated",
+            escalated=True,
+        )
+    )
+
+    await fixture.user_handlers.on_message(fixture.context, "Хочу к человеку")
+
+    assert fixture.gateway.cancel_choices == [
+        (CHAT_ID, fixture.config_manager.current_config.escalation_user_notice, cancel_callback_data(SESSION_ID))
+    ]
+
+
+async def test_escalation_notice_has_no_button_when_cancel_disabled() -> None:
+    config = make_config(allow_user_cancel_escalation=False)
+    fixture = make_fixture(
+        config=config,
+        response=RunResponse(
+            agent="Dental Support",
+            output="Подключаю оператора",
+            session_status="escalated",
+            escalated=True,
+        ),
+    )
+
+    await fixture.user_handlers.on_message(fixture.context, "Хочу к человеку")
+
+    assert fixture.gateway.cancel_choices == []
+    assert fixture.gateway.messages[-1].text == config.escalation_user_notice
+
+
+async def test_user_cancel_releases_session_and_clears_keyboard() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    topic_id = fixture.gateway.cards[0].thread_id
+
+    released = await fixture.user_handlers.on_user_cancel(fixture.context, message_id=555)
+
+    assert released is True
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.is_escalated is False
+    assert session.topic_id is None
+    assert session.last_escalation_id == 7
+    assert fixture.gateway.cleared_keyboards == [(CHAT_ID, 555)]
+    assert fixture.ai_runner.release_calls == [SESSION_ID]
+    assert fixture.gateway.closed_topics == [(OPERATOR_CHAT_ID, topic_id)]
+    assert fixture.gateway.messages[-1].text == "Вы отменили вызов оператора. Виртуальный ассистент снова на связи!"
+
+
+async def test_user_cancel_is_ignored_when_disabled() -> None:
+    fixture = make_fixture(config=make_config(allow_user_cancel_escalation=False))
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+
+    released = await fixture.user_handlers.on_user_cancel(fixture.context, message_id=555)
+
+    assert released is False
+    assert fixture.gateway.cleared_keyboards == []
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.is_escalated is True
+
+
+async def test_start_resets_pending_escalation() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+
+    await fixture.user_handlers.on_start(fixture.context)
+
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.is_escalated is False
+    assert fixture.ai_runner.release_calls == [SESSION_ID]
+    assert fixture.gateway.closed_topics == [(OPERATOR_CHAT_ID, fixture.gateway.cards[0].thread_id)]
+    # Пользователь получил уведомление об отмене, затем обычное приветствие /start.
+    assert [message.text for message in fixture.gateway.messages] == [
+        "Вы отменили вызов оператора. Виртуальный ассистент снова на связи!",
+        fixture.config_manager.current_config.welcome_message,
+    ]
+
+
+async def test_expired_escalation_is_released_on_incoming_message() -> None:
+    """Ленивая страховка: просроченный срок возвращает диалог ассистенту до вызова агента."""
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    await fixture.repository.set_escalation_expires_at(SESSION_ID, datetime.now(UTC) - timedelta(minutes=1))
+
+    await fixture.user_handlers.on_message(fixture.context, "Ау?")
+
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.is_escalated is False
+    assert [call["prompt"] for call in fixture.ai_runner.run_calls] == ["Ау?"]
+    # В топик операторов ушло сервисное сообщение о закрытии, пользователю — уведомление.
+    assert [message.text for message in fixture.gateway.html_messages] == [
+        "⏱ Обращение закрыто по таймауту неактивности"
+    ]
+    assert fixture.gateway.messages[0].text == (
+        "Оператор сейчас не смог подключиться. Виртуальный ассистент снова на связи — "
+        "Вы можете продолжить диалог здесь."
+    )
+
+
+async def test_escalation_schedules_timeout_timer() -> None:
+    fixture = make_fixture()
+
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+
+    assert len(fixture.timer.scheduled) == 1
+    session_id, escalation_id, expires_at = fixture.timer.scheduled[0]
+    assert (session_id, escalation_id) == (SESSION_ID, 7)
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.escalation_expires_at == expires_at
+    assert session.escalation_activity_at is not None
+
+
+async def test_escalation_without_timeout_does_not_schedule() -> None:
+    fixture = make_fixture(config=make_config(escalation_timeout_minutes=None))
+
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+
+    assert fixture.timer.scheduled == []
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.escalation_expires_at is None
+
+
+async def test_operator_message_extends_escalation_deadline() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    topic_id = fixture.gateway.cards[0].thread_id
+    assert topic_id is not None
+    fixture.timer.scheduled.clear()
+
+    assert await fixture.operator_handlers.on_operator_message(topic_id, "Я на связи") is True
+
+    assert fixture.repository.touch_calls == [(SESSION_ID, 30)]
+    assert len(fixture.timer.scheduled) == 1
+    assert fixture.timer.scheduled[0][:2] == (SESSION_ID, 7)
+
+
+async def test_timeout_handler_releases_session_and_closes_topic() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    topic_id = fixture.gateway.cards[0].thread_id
+    await fixture.repository.set_escalation_expires_at(SESSION_ID, datetime.now(UTC) - timedelta(minutes=1))
+    handler = make_timeout_handler(fixture)
+
+    await handler.on_timeout(make_timeout_message())
+
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.is_escalated is False
+    assert fixture.gateway.closed_topics == [(OPERATOR_CHAT_ID, topic_id)]
+    assert fixture.gateway.messages[-1].text == (
+        "Оператор сейчас не смог подключиться. Виртуальный ассистент снова на связи — "
+        "Вы можете продолжить диалог здесь."
+    )
+
+
+async def test_timeout_handler_ignores_already_released_session() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    handler = make_timeout_handler(fixture)
+
+    await handler.on_timeout(make_timeout_message())
+
+    assert fixture.ai_runner.release_calls == []
+    assert fixture.timer.scheduled == []
+
+
+async def test_apply_timeout_config_releases_expired_escalation() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    await fixture.repository.set_escalation_expires_at(SESSION_ID, datetime.now(UTC) - timedelta(minutes=5))
+    fixture.repository.force_activity_at(SESSION_ID, datetime.now(UTC) - timedelta(hours=2))
+    handler = make_timeout_handler(fixture)
+
+    await handler.apply_timeout_config(30)
+
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.is_escalated is False
+
+
+async def test_apply_timeout_config_disables_autoreturn() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    handler = make_timeout_handler(fixture)
+    fixture.timer.scheduled.clear()
+
+    await handler.apply_timeout_config(None)
+
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.escalation_expires_at is None
+    assert fixture.timer.scheduled == []
+
+
+async def test_apply_timeout_config_reschedules_open_escalation() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    handler = make_timeout_handler(fixture)
+    fixture.timer.scheduled.clear()
+
+    await handler.apply_timeout_config(10)
+
+    assert len(fixture.timer.scheduled) == 1
+    session_id, escalation_id, expires_at = fixture.timer.scheduled[0]
+    assert (session_id, escalation_id) == (SESSION_ID, 7)
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.escalation_expires_at == expires_at
+
+
+async def test_release_card_is_not_rewritten_when_session_already_released() -> None:
+    """Гонка «оператор нажал кнопку, таймер уже вернул диалог» не дублирует уведомления."""
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    await fixture.repository.release_if_escalated(SESSION_ID)
+    fixture.gateway.messages.clear()
+
+    released = await fixture.operator_handlers.on_release(SESSION_ID, message_id=701, callback_query_id="callback-3")
+
+    assert released is False
+    assert fixture.gateway.edited == []
+    assert fixture.gateway.messages == []
+    assert fixture.gateway.answers == [("callback-3", "Диалог уже возвращён ассистенту")]
+
+
+# --- Режим единого чата: закрытие карточки тикета -------------------------
+
+
+async def test_single_chat_ticket_card_closed_on_user_cancel() -> None:
+    """``use_forum_topics=False``: карточка редактируется, кнопка возврата снимается."""
+    fixture = make_fixture(config=make_config(use_forum_topics=False))
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    card = fixture.gateway.cards[0]
+    assert card.thread_id is None
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    # В едином чате роль ``topic_id`` играет ``message_id`` карточки.
+    assert session.topic_id == card.message_id
+
+    released = await fixture.user_handlers.on_user_cancel(fixture.context)
+
+    assert released is True
+    assert fixture.gateway.closed_cards == [
+        (OPERATOR_CHAT_ID, card.message_id, format_system_closed_card("user_cancel"))
+    ]
+    assert fixture.gateway.closed_topics == []
+    assert fixture.gateway.html_messages == []
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.topic_id is None
+
+
+async def test_single_chat_ticket_card_closed_on_timeout() -> None:
+    """``use_forum_topics=False``: таймаут закрывает карточку без закрытия топика."""
+    fixture = make_fixture(config=make_config(use_forum_topics=False))
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    card = fixture.gateway.cards[0]
+    await fixture.repository.set_escalation_expires_at(SESSION_ID, datetime.now(UTC) - timedelta(minutes=1))
+
+    await make_timeout_handler(fixture).on_timeout(make_timeout_message())
+
+    assert fixture.gateway.closed_cards == [(OPERATOR_CHAT_ID, card.message_id, format_system_closed_card("timeout"))]
+    assert fixture.gateway.closed_topics == []
+
+
+async def test_start_during_escalation_closes_ticket_and_clears_cancel_button() -> None:
+    """``/start`` во время эскалации закрывает тикет и снимает кнопку отмены."""
+    fixture = make_fixture(
+        config=make_config(use_forum_topics=False),
+        response=RunResponse(
+            agent="Dental Support",
+            output="Подключаю оператора",
+            session_status="escalated",
+            escalated=True,
+        ),
+    )
+    await fixture.user_handlers.on_message(fixture.context, "Хочу к человеку")
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    card = fixture.gateway.cards[0]
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.is_escalated is True
+    cancel_message_id = session.cancel_message_id
+    assert cancel_message_id is not None
+
+    await fixture.user_handlers.on_start(fixture.context)
+
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.is_escalated is False
+    assert fixture.ai_runner.release_calls == [SESSION_ID]
+    # Кнопка «Вернуться к ассистенту» снята, карточка тикета закрыта системой.
+    assert fixture.gateway.cleared_keyboards == [(CHAT_ID, cancel_message_id)]
+    assert fixture.gateway.closed_cards == [
+        (OPERATOR_CHAT_ID, card.message_id, format_system_closed_card("user_cancel"))
+    ]
+    assert session.cancel_message_id is None

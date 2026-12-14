@@ -37,6 +37,11 @@ class UserSession(Base):
     topic_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
     # Сохраняется и после release: защита от повторных EscalationEvent (at-least-once).
     last_escalation_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    # ``message_id`` уведомления с кнопкой «Вернуться к ассистенту» (снимаем клавиатуру при release).
+    cancel_message_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True)
+    # TTL ожидания оператора: активность оператора и рассчитанный срок автовозврата.
+    escalation_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    escalation_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

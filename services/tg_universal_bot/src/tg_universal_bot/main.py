@@ -12,15 +12,18 @@ from aiogram.types import CallbackQuery, Message
 from ai_runner_client.config_manager import DynamicConfigManager
 from ai_runner_client.db.base import create_session_factory
 from ai_runner_client.escalation_consumer import EscalationConsumer
+from ai_runner_client.escalation_timeout import EscalationTimeoutBroker, EscalationTimeoutMessage
 from ai_runner_client.http_client import AiRunnerClient
 from ai_runner_client.logging import configure_logging
 from ai_runner_client.settings import secret_value
 from ai_runner_client.telegram import create_telegram_bot
 from tg_universal_bot.aiogram_gateway import AiogramGateway
-from tg_universal_bot.bot_config import TelegramBotConfig
+from tg_universal_bot.bot_config import TelegramBotConfig, effective_timeout_minutes
 from tg_universal_bot.env_settings import TgBotEnvSettings
 from tg_universal_bot.handlers import OperatorHandlers, UserContext, UserHandlers
 from tg_universal_bot.handlers.operator import RELEASE_CALLBACK_PREFIX
+from tg_universal_bot.handlers.user import CANCEL_CALLBACK_PREFIX
+from tg_universal_bot.release import EscalationTimeoutHandler, create_release_use_case
 from tg_universal_bot.repository import TgSessionRepository
 
 logger = logging.getLogger(__name__)
@@ -101,6 +104,20 @@ def build_router(
             callback_query_id=callback.id,
         )
 
+    @router.callback_query(F.data.startswith(CANCEL_CALLBACK_PREFIX))
+    async def handle_user_cancel(callback: CallbackQuery) -> None:
+        if callback.data is None or callback.from_user is None or callback.message is None:
+            await callback.answer()
+            return
+        ctx = UserContext(
+            user_id=callback.from_user.id,
+            chat_id=callback.message.chat.id,
+            username=callback.from_user.username,
+            full_name=callback.from_user.full_name,
+        )
+        released = await user_handlers.on_user_cancel(ctx, message_id=callback.message.message_id)
+        await callback.answer("Диалог возвращён ассистенту" if released else "Ожидание оператора уже завершено")
+
     @router.message(F.text)
     async def handle_text(message: Message) -> None:
         if message.text is None:
@@ -145,15 +162,51 @@ async def run() -> None:
         base_url=settings.ai_runner_base_url,
         api_key=settings.ai_runner_api_key,
     )
+    # Поздняя привязка: консьюмер таймеров ссылается на обработчик, который сам
+    # ссылается на брокер — цикл разрывается присваиванием после сборки.
+    timeout_handler_ref: list[EscalationTimeoutHandler] = []
+
+    async def _on_timeout(message: EscalationTimeoutMessage) -> None:
+        if timeout_handler_ref:
+            await timeout_handler_ref[0].on_timeout(message)
+
+    def _timeout_minutes() -> int | None:
+        current = config_manager.current_config or TelegramBotConfig()
+        return effective_timeout_minutes(current.escalation_timeout_minutes)
+
+    async def _on_config_reloaded(config: TelegramBotConfig) -> None:
+        if timeout_handler_ref:
+            await timeout_handler_ref[0].apply_timeout_config(config.escalation_timeout_minutes)
+
     config_manager = DynamicConfigManager[TelegramBotConfig](
         client=ai_runner,
         service_code=settings.service_code,
         display_name=settings.display_name,
         config_model=TelegramBotConfig,
         rabbitmq_url=settings.rabbitmq_url,
+        on_reloaded=_on_config_reloaded,
     )
     bot = build_bot(settings)
     gateway = AiogramGateway(bot)
+    timeout_broker = EscalationTimeoutBroker(
+        service_code=settings.service_code,
+        rabbitmq_url=settings.rabbitmq_url,
+        on_timeout=_on_timeout,
+    )
+    releaser = create_release_use_case(
+        config=config_manager,
+        repository=repository,
+        ai_runner=ai_runner,
+        gateway=gateway,
+        service_code=settings.service_code,
+    )
+    timeout_handler = EscalationTimeoutHandler(
+        repository=repository,
+        timer=timeout_broker,
+        releaser=releaser,
+        service_code=settings.service_code,
+    )
+    timeout_handler_ref.append(timeout_handler)
 
     user_handlers = UserHandlers(
         config_manager=config_manager,
@@ -161,6 +214,7 @@ async def run() -> None:
         ai_runner=ai_runner,
         gateway=gateway,
         service_code=settings.service_code,
+        releaser=releaser,
     )
     operator_handlers = OperatorHandlers(
         config_manager=config_manager,
@@ -168,6 +222,9 @@ async def run() -> None:
         ai_runner=ai_runner,
         gateway=gateway,
         service_code=settings.service_code,
+        releaser=releaser,
+        timer=timeout_broker,
+        timeout_minutes=_timeout_minutes,
     )
     escalation_consumer = EscalationConsumer(
         service_code=settings.service_code,
@@ -185,12 +242,18 @@ async def run() -> None:
         )
     )
 
+    await timeout_broker.start()
     await config_manager.start()
     await escalation_consumer.start()
+    # Таймеры живут только в RabbitMQ — после рестарта восстанавливаем их из БД.
+    await timeout_handler.apply_timeout_config(
+        (config_manager.current_config or TelegramBotConfig()).escalation_timeout_minutes
+    )
     try:
         await dispatcher.start_polling(bot)
     finally:
         await escalation_consumer.stop()
+        await timeout_broker.stop()
         await config_manager.stop()
         await ai_runner.aclose()
         await bot.session.close()

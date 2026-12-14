@@ -50,11 +50,37 @@ class TelegramBotConfig(BaseModel):
         default="Оператор завершил диалог. Виртуальный ассистент снова на связи!",
         description="Уведомление пользователю после возврата диалога боту",
     )
+    allow_user_cancel_escalation: bool = Field(
+        default=True,
+        description="Показывать кнопку «Вернуться к ассистенту» при ожидании оператора",
+    )
+    escalation_timeout_minutes: int | None = Field(
+        default=30,
+        description="Автовозврат к ассистенту по таймауту неактивности в минутах (None или 0 — выключено)",
+    )
+    user_cancel_notice: str = Field(
+        default="Вы отменили вызов оператора. Виртуальный ассистент снова на связи!",
+        description="Уведомление пользователю после ручной отмены ожидания оператора",
+    )
+    timeout_release_notice: str = Field(
+        default=(
+            "Оператор сейчас не смог подключиться. "
+            "Виртуальный ассистент снова на связи — Вы можете продолжить диалог здесь."
+        ),
+        description="Уведомление пользователю при автовозврате по таймауту",
+    )
     error_fallback_message: str = Field(
         default="Произошла временная ошибка. Попробуйте повторить сообщение.",
         description="Ответ при ошибке вызова ai-runner",
     )
     request_timeout_seconds: int = Field(default=60, description="Таймаут ожидания ответа ai-runner")
+
+
+def effective_timeout_minutes(minutes: int | None) -> int | None:
+    """Нормализует настройку таймаута: ``None`` и ``<= 0`` выключают автовозврат."""
+    if minutes is None or minutes <= 0:
+        return None
+    return minutes
 
 
 def agent_slug(agent_name: str) -> str:

@@ -74,6 +74,40 @@ def format_release_card(escalation_id: int | None) -> str:
     return f"🟢 <b>Тикет {marker} закрыт</b>\nДиалог возвращён виртуальному ассистенту.".strip()
 
 
+#: Сервисное сообщение в Forum Topic при закрытии тикета системой.
+SYSTEM_TOPIC_NOTICES: dict[str, str] = {
+    "user_cancel": "⚪ Клиент отменил вызов оператора и вернулся к ассистенту",
+    "timeout": "⏱ Обращение закрыто по таймауту неактивности",
+    "operator": "🟢 Диалог возвращён виртуальному ассистенту",
+}
+
+#: Заголовок карточки тикета, закрытого системой (единый чат, без топиков).
+SYSTEM_CLOSE_HEADLINES: dict[str, str] = {
+    "user_cancel": "⚪ <b>Тикет закрыт: клиент отменил вызов</b>",
+    "timeout": "⏱ <b>Тикет закрыт по таймауту</b>",
+    "operator": "🟢 <b>Тикет закрыт</b>",
+}
+
+#: Пояснение под заголовком закрытой системой карточки.
+SYSTEM_CLOSE_DETAILS: dict[str, str] = {
+    "user_cancel": "Клиент отменил вызов оператора и вернулся к ассистенту.",
+    "timeout": "Обращение закрыто по таймауту неактивности.",
+    "operator": "Диалог возвращён виртуальному ассистенту.",
+}
+
+
+def format_system_closed_card(reason: str) -> str:
+    """Карточка тикета, закрытого системой (отмена клиентом или таймаут)."""
+    headline = SYSTEM_CLOSE_HEADLINES.get(reason, SYSTEM_CLOSE_HEADLINES["operator"])
+    detail = SYSTEM_CLOSE_DETAILS.get(reason, SYSTEM_CLOSE_DETAILS["operator"])
+    return f"{headline}\n{detail}"
+
+
+def format_system_close_notice(reason: str) -> str:
+    """Сервисное сообщение в топик операторов о закрытии обращения системой."""
+    return SYSTEM_TOPIC_NOTICES.get(reason, SYSTEM_TOPIC_NOTICES["operator"])
+
+
 def format_operator_message(text: str) -> str:
     """Префикс ответа оператора, пересылаемого пользователю."""
     return f"👩‍💼 <b>Оператор:</b> {escape_html(text)}"

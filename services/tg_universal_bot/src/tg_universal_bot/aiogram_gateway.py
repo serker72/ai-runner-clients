@@ -14,6 +14,9 @@ from tg_universal_bot.formatting import escape_html, split_text
 
 logger = logging.getLogger(__name__)
 
+#: Текст inline-кнопки отмены вызова оператора в личном чате с ботом.
+CANCEL_BUTTON_TEXT = "↩️ Вернуться к ассистенту"
+
 
 class AiogramGateway:
     """Тонкая обёртка над ``aiogram.Bot``: без бизнес-логики и без БД."""
@@ -72,6 +75,27 @@ class AiogramGateway:
         )
         return message.message_id
 
+    async def send_cancel_choice(self, chat_id: int, text: str, *, callback_data: str) -> int:
+        """Сообщение с кнопкой отмены вызова оператора."""
+        keyboard = InlineKeyboardMarkup(
+            inline_keyboard=[[InlineKeyboardButton(text=CANCEL_BUTTON_TEXT, callback_data=callback_data[:64])]]
+        )
+        message = await self._bot.send_message(
+            chat_id=chat_id,
+            text=escape_html(text),
+            parse_mode=ParseMode.HTML,
+            reply_markup=keyboard,
+        )
+        return message.message_id
+
+    async def clear_keyboard(self, chat_id: int, message_id: int) -> None:
+        """Убирает inline-клавиатуру у сообщения (ошибки игнорируются вызывающим кодом)."""
+        await self._bot.edit_message_reply_markup(
+            chat_id=chat_id,
+            message_id=message_id,
+            reply_markup=None,
+        )
+
     async def create_topic(self, chat_id: int, name: str) -> int | None:
         created = await self._bot.create_forum_topic(chat_id=chat_id, name=name[:128])
         return created.message_thread_id
@@ -103,6 +127,16 @@ class AiogramGateway:
             message_id=message_id,
             text=text,
             parse_mode=ParseMode.HTML,
+        )
+
+    async def close_card(self, chat_id: int, message_id: int, text: str) -> None:
+        """Редактирует карточку закрытого тикета, снимая кнопку возврата диалога."""
+        await self._bot.edit_message_text(
+            chat_id=chat_id,
+            message_id=message_id,
+            text=text,
+            parse_mode=ParseMode.HTML,
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
         )
 
     async def close_topic(self, chat_id: int, thread_id: int) -> None:

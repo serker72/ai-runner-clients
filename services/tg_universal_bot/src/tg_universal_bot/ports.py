@@ -61,6 +61,14 @@ class TelegramGateway(Protocol):
         """Отправляет inline-клавиатуру выбора агента."""
         ...
 
+    async def send_cancel_choice(self, chat_id: int, text: str, *, callback_data: str) -> int:
+        """Отправляет сообщение с inline-кнопкой «Вернуться к ассистенту»."""
+        ...
+
+    async def clear_keyboard(self, chat_id: int, message_id: int) -> None:
+        """Убирает inline-клавиатуру у ранее отправленного сообщения."""
+        ...
+
     async def create_topic(self, chat_id: int, name: str) -> int | None:
         """Создаёт Forum Topic и возвращает его ``message_thread_id``."""
         ...
@@ -79,6 +87,10 @@ class TelegramGateway(Protocol):
 
     async def edit_card(self, chat_id: int, message_id: int, text: str) -> None:
         """Редактирует ранее отправленную карточку."""
+        ...
+
+    async def close_card(self, chat_id: int, message_id: int, text: str) -> None:
+        """Редактирует карточку и снимает с неё inline-клавиатуру."""
         ...
 
     async def close_topic(self, chat_id: int, thread_id: int) -> None:
