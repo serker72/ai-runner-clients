@@ -5,13 +5,15 @@ from __future__ import annotations
 from collections.abc import Awaitable, Callable
 from typing import Protocol
 
+from ai_runner_client.escalation_release import ReleaseReason
 from ai_runner_client.schemas import EscalationEvent
 from web_chat_widget.repository import SessionSnapshot
 
 #: Колбэк ответа оператора: ``on_operator_reply(session_id, text)``.
 OperatorReplyCallback = Callable[[str, str], Awaitable[None]]
-#: Колбэк возврата диалога ассистенту: ``on_operator_release(session_id)``.
-OperatorReleaseCallback = Callable[[str], Awaitable[None]]
+#: Колбэк возврата диалога ассистенту: ``on_operator_release(session_id) -> bool``.
+#: ``True`` — диалог вернул именно этот вызов (``False`` — сессия уже освобождена).
+OperatorReleaseCallback = Callable[[str], Awaitable[bool]]
 
 
 class SessionLookup(Protocol):
@@ -49,4 +51,12 @@ class OperatorBridge(Protocol):
 
     async def close_ticket(self, thread_id: str) -> None:
         """Закрывает тред/тикет после возврата диалога ассистенту."""
+        ...
+
+    async def close_ticket_by_system(self, thread_id: str, reason: ReleaseReason) -> None:
+        """Закрывает тикет по инициативе системы (отмена клиентом или таймаут).
+
+        Оператор не должен начать обрабатывать уже неактуальное обращение,
+        поэтому карточка помечается как закрытая, а inline-кнопка снимается.
+        """
         ...

@@ -43,6 +43,10 @@ class ChatSession(Base):
     external_thread_id: Mapped[str | None] = mapped_column(String(255), nullable=True, index=True)
     # Сохраняется и после release: защита от повторных EscalationEvent (at-least-once).
     last_escalation_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)
+    # Время перевода на оператора или последнего ответа оператора (точка отсчёта TTL).
+    escalation_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Срок автовозврата к ассистенту; None — автовозврат выключен или сессия не эскалирована.
+    escalation_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

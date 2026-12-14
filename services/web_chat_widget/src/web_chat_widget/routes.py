@@ -4,19 +4,25 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, cast
 
 import httpx
 from fastapi import APIRouter, Query, Request, WebSocket, WebSocketDisconnect
+from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse, Response
 
+from ai_runner_client.escalation_timeout import EscalationTimer
 from web_chat_widget.bridges.base import OperatorBridge
 from web_chat_widget.connection_manager import ConnectionManager
+from web_chat_widget.payloads import escalation_state_payload, message_payload, notice_payload
 from web_chat_widget.ports import AgentRunner, ConfigProvider
-from web_chat_widget.repository import ChatRepository, MessageSnapshot, SessionSnapshot
-from web_chat_widget.widget_config import WebWidgetConfig
+from web_chat_widget.release import SessionReleaser
+from web_chat_widget.repository import ChatRepository, SessionSnapshot
+from web_chat_widget.widget_config import WebWidgetConfig, effective_timeout_minutes
 
 logger = logging.getLogger(__name__)
 
@@ -40,10 +46,15 @@ class WidgetServices:
     bridge: OperatorBridge
     connections: ConnectionManager
     service_code: str
+    releaser: SessionReleaser
 
     def current_config(self) -> WebWidgetConfig:
         """Актуальный конфиг; значения по умолчанию, пока ``ai-runner`` не ответил."""
         return self.config.current_config or WebWidgetConfig()
+
+    def timeout_minutes(self) -> int | None:
+        """Нормализованный таймаут автовозврата (``None`` — выключен)."""
+        return effective_timeout_minutes(self.current_config().escalation_timeout_minutes)
 
 
 def get_services(request: Request) -> WidgetServices:
@@ -66,42 +77,28 @@ def _with_cors(response: Response, origin: str | None) -> Response:
     return response
 
 
-def message_payload(message: MessageSnapshot) -> dict[str, Any]:
-    """Сериализует сообщение диалога для WebSocket-клиента."""
-    return {
-        "type": "message",
-        "id": message.id,
-        "role": message.role,
-        "content": message.content,
-        "created_at": message.created_at.isoformat(),
-    }
-
-
-def notice_payload(content: str, *, level: str = "info") -> dict[str, Any]:
-    """Служебное сообщение, которое не сохраняется в историю."""
-    return {"type": "notice", "level": level, "content": content}
-
-
 class OperatorCallbacks:
     """Колбэки моста: ответ оператора и возврат диалога ассистенту."""
 
     def __init__(
         self,
         *,
-        config: ConfigProvider[WebWidgetConfig],
         repository: ChatRepository,
-        ai_runner: AgentRunner,
         connections: ConnectionManager,
+        releaser: SessionReleaser,
+        timer: EscalationTimer | None = None,
+        timeout_minutes: Callable[[], int | None] | None = None,
         service_code: str,
     ) -> None:
-        self._config = config
         self._repository = repository
-        self._ai_runner = ai_runner
         self._connections = connections
+        self._releaser = releaser
+        self._timer = timer
+        self._timeout_minutes = timeout_minutes or (lambda: None)
         self._service_code = service_code
 
     async def on_operator_reply(self, session_id: str, text: str) -> None:
-        """Сохраняет ответ оператора и пушит его в активные сокеты сессии."""
+        """Сохраняет ответ оператора, пушит его в сокеты и продлевает ожидание."""
         try:
             saved = await self._repository.add_message(session_id, role="operator", content=text)
         except LookupError:
@@ -111,6 +108,7 @@ class OperatorCallbacks:
             )
             return
         delivered = await self._connections.send(session_id, message_payload(saved))
+        await self._extend_escalation(session_id)
         logger.info(
             "operator reply delivered",
             extra={
@@ -120,32 +118,24 @@ class OperatorCallbacks:
             },
         )
 
-    async def on_operator_release(self, session_id: str) -> None:
-        """Возвращает сессию ассистенту, сбрасывает эскалацию и уведомляет посетителя."""
-        try:
-            await self._ai_runner.release_session(session_id)
-        except httpx.HTTPError:
-            # Возврат диалога в ui важнее, чем ошибка транзитного вызова ai-runner.
-            logger.exception(
-                "ai-runner session release failed",
-                extra={"session_id": session_id, "service_code": self._service_code},
-            )
+    async def on_operator_release(self, session_id: str) -> bool:
+        """Возвращает диалог ассистенту по инициативе оператора (``True`` — сделано сейчас)."""
+        outcome = await self._releaser.release(session_id, "operator")
+        return outcome.released
 
-        try:
-            await self._repository.release(session_id)
-            notice = (self._config.current_config or WebWidgetConfig()).release_user_notice
-            saved = await self._repository.add_message(session_id, role="system", content=notice)
-        except LookupError:
-            logger.warning(
-                "release for unknown session ignored",
-                extra={"session_id": session_id, "service_code": self._service_code},
-            )
+    async def _extend_escalation(self, session_id: str) -> None:
+        """Пересчитывает срок автовозврата после ответа оператора и переставляет таймер."""
+        expires_at = await self._repository.touch_escalation(
+            session_id,
+            timeout_minutes=self._timeout_minutes(),
+        )
+        if self._timer is None or expires_at is None:
             return
-
-        await self._connections.send(session_id, message_payload(saved))
-        logger.info(
-            "dialog returned to assistant",
-            extra={"session_id": session_id, "service_code": self._service_code},
+        session = await self._repository.get_session(session_id)
+        await self._timer.schedule(
+            session_id=session_id,
+            escalation_id=session.last_escalation_id if session is not None else None,
+            expected_expires_at=expires_at,
         )
 
 
@@ -182,6 +172,9 @@ async def widget_config(request: Request) -> Response:
         "maintenance_message": config.maintenance_message,
         "escalation_user_notice": config.escalation_user_notice,
         "release_user_notice": config.release_user_notice,
+        "allow_user_cancel_escalation": config.allow_user_cancel_escalation,
+        "user_cancel_notice": config.user_cancel_notice,
+        "timeout_release_notice": config.timeout_release_notice,
         "is_active": services.config.is_active,
     }
     response = JSONResponse(payload, headers={"Cache-Control": "no-store"})
@@ -204,6 +197,33 @@ async def widget_script(request: Request) -> Response:
 async def demo() -> Response:
     """Локальная демо-страница для ручной проверки виджета."""
     return FileResponse(DEMO_PAGE, media_type="text/html")
+
+
+@router.post("/api/sessions/{session_id}/cancel-escalation")
+async def cancel_escalation(
+    request: Request,
+    session_id: Annotated[str, PathParam(min_length=1, max_length=255)],
+) -> Response:
+    """Ручная отмена ожидания оператора: тот же сценарий, что и кадр ``cancel_escalation``.
+
+    Проверка прав идентична остальным публичным эндпоинтам виджета — ``Origin``
+    по ``config.allowed_origins``; отдельного секрета у сессии нет.
+    """
+    services = get_services(request)
+    config = services.current_config()
+    origin = request.headers.get("origin")
+    if not origin_allowed(config.allowed_origins, origin):
+        logger.warning(
+            "cancel-escalation request from disallowed origin",
+            extra={"service_code": services.service_code, "origin": origin},
+        )
+        return JSONResponse({"detail": "origin is not allowed"}, status_code=403)
+    if not config.allow_user_cancel_escalation:
+        return JSONResponse({"detail": "user cancel is disabled"}, status_code=403)
+
+    outcome = await services.releaser.release(session_id, "user_cancel")
+    response = JSONResponse({"session_id": session_id, "status": outcome.status})
+    return _with_cors(response, origin)
 
 
 @router.websocket("/ws/chat")
@@ -239,7 +259,11 @@ async def chat(
     try:
         await _send_history(websocket, services.repository, session, config, services.config.is_active)
         while True:
-            text = _extract_text(await _receive(websocket))
+            payload = await _receive(websocket)
+            if payload.get("type") == "cancel_escalation":
+                await _handle_cancel_escalation(services, session_id)
+                continue
+            text = _extract_text(payload)
             if text is None:
                 continue
             await _handle_user_message(services, session_id, text)
@@ -273,6 +297,44 @@ def _extract_text(payload: dict[str, Any]) -> str | None:
     return text or None
 
 
+async def _release_expired_escalation(services: WidgetServices, session: SessionSnapshot) -> bool:
+    """Ленивая страховка: освобождает сессию, если срок автовозврата уже истёк.
+
+    Нужна на случай, когда сообщение из DLX ещё не обработано, а посетитель уже
+    пишет: реплика должна уйти ассистенту, а не в неактуальный тред оператора.
+    """
+    expires_at = session.escalation_expires_at
+    if not session.is_escalated or expires_at is None:
+        return False
+    if expires_at > datetime.now(UTC):
+        return False
+    logger.info(
+        "expired escalation released on incoming message",
+        extra={
+            "service_code": services.service_code,
+            "session_id": session.session_id,
+            "escalation_id": session.last_escalation_id,
+        },
+    )
+    outcome = await services.releaser.release(session.session_id, "timeout")
+    return outcome.released
+
+
+async def _handle_cancel_escalation(services: WidgetServices, session_id: str) -> None:
+    """Отмена ожидания оператора по инициативе посетителя (кадр ``cancel_escalation``)."""
+    if not services.current_config().allow_user_cancel_escalation:
+        logger.info(
+            "user cancel is disabled by config",
+            extra={"service_code": services.service_code, "session_id": session_id},
+        )
+        await services.connections.send(
+            session_id,
+            notice_payload("Отмена вызова оператора отключена.", level="warning"),
+        )
+        return
+    await services.releaser.release(session_id, "user_cancel")
+
+
 async def _send_history(
     websocket: WebSocket,
     repository: ChatRepository,
@@ -303,6 +365,11 @@ async def _handle_user_message(services: WidgetServices, session_id: str, text: 
     session = await services.repository.get_session(session_id)
     if session is None:  # pragma: no cover - сессия создана при подключении
         return
+
+    if await _release_expired_escalation(services, session):
+        session = await services.repository.get_session(session_id)
+        if session is None:  # pragma: no cover - сессия только что существовала
+            return
 
     sender_name = session.visitor_name or DEFAULT_VISITOR_NAME
     if session.is_escalated:
@@ -392,3 +459,4 @@ async def _run_agent(
             session.session_id,
             notice_payload(config.escalation_user_notice, level="info"),
         )
+        await services.connections.send(session.session_id, escalation_state_payload(True))

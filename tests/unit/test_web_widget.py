@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 from collections.abc import Iterator
 from dataclasses import replace
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -29,13 +29,21 @@ from fastapi.testclient import TestClient
 from pydantic import SecretStr, ValidationError
 from starlette.websockets import WebSocketDisconnect, WebSocketState
 
+from ai_runner_client.escalation_release import EscalationReleaseOutcome
+from ai_runner_client.escalation_timeout import EscalationTimeoutMessage, TimeoutSessionState
 from ai_runner_client.schemas import EscalationEvent, RunResponse, SessionStatusResponse
-from web_chat_widget.bridges import NoOpBridge, TelegramForumBridge, create_operator_bridge
+from web_chat_widget.bridges import (
+    NoOpBridge,
+    OperatorBridge,
+    TelegramForumBridge,
+    create_operator_bridge,
+)
 from web_chat_widget.bridges.telegram_forum import RELEASE_BUTTON_TEXT, RELEASE_CALLBACK_DATA
 from web_chat_widget.connection_manager import ConnectionManager
 from web_chat_widget.env_settings import WebWidgetEnvSettings
 from web_chat_widget.escalation_handler import EscalationHandler
-from web_chat_widget.repository import MessageSnapshot, SessionSnapshot
+from web_chat_widget.release import EscalationTimeoutHandler, create_release_use_case
+from web_chat_widget.repository import MessageSnapshot, SessionSnapshot, escalation_deadline
 from web_chat_widget.routes import OperatorCallbacks, WidgetServices, chat, router
 from web_chat_widget.widget_config import WebWidgetConfig
 
@@ -73,6 +81,8 @@ class FakeChatRepository:
         self.messages: list[MessageSnapshot] = []
         self.mark_calls: list[tuple[str, str | None, str | None, int]] = []
         self.release_calls: list[str] = []
+        self.touch_calls: list[tuple[str, int | None]] = []
+        self.expires_calls: list[tuple[str, datetime | None]] = []
         self._next_id = 100
 
     def add_session(self, session_id: str = SESSION_ID, **overrides: Any) -> SessionSnapshot:
@@ -85,6 +95,8 @@ class FakeChatRepository:
             "bridge_type": None,
             "external_thread_id": None,
             "last_escalation_id": None,
+            "escalation_activity_at": None,
+            "escalation_expires_at": None,
         }
         payload.update(overrides)
         snapshot = SessionSnapshot(**payload)
@@ -160,21 +172,71 @@ class FakeChatRepository:
         bridge_type: str | None,
         external_thread_id: str | None,
         escalation_id: int,
-    ) -> None:
+        timeout_minutes: int | None = None,
+    ) -> datetime | None:
         self.mark_calls.append((session_id, bridge_type, external_thread_id, escalation_id))
         row = self._require(session_id)
         last = row.last_escalation_id
+        expires_at = escalation_deadline(NOW, timeout_minutes)
         self._replace(
             session_id,
             is_escalated=True,
             bridge_type=bridge_type,
             external_thread_id=external_thread_id,
             last_escalation_id=escalation_id if last is None or escalation_id >= last else last,
+            escalation_activity_at=NOW,
+            escalation_expires_at=expires_at,
+        )
+        return expires_at
+
+    async def touch_escalation(self, session_id: str, *, timeout_minutes: int | None) -> datetime | None:
+        self.touch_calls.append((session_id, timeout_minutes))
+        row = self.sessions.get(session_id)
+        if row is None or not row.is_escalated:
+            return None
+        expires_at = escalation_deadline(NOW, timeout_minutes)
+        self._replace(session_id, escalation_activity_at=NOW, escalation_expires_at=expires_at)
+        return expires_at
+
+    async def set_escalation_expires_at(self, session_id: str, expires_at: datetime | None) -> None:
+        self.expires_calls.append((session_id, expires_at))
+        self._replace(session_id, escalation_expires_at=expires_at)
+
+    async def get_timeout_state(self, session_id: str) -> TimeoutSessionState | None:
+        row = self.sessions.get(session_id)
+        if row is None:
+            return None
+        return TimeoutSessionState(
+            is_escalated=row.is_escalated,
+            escalation_id=row.last_escalation_id,
+            escalation_expires_at=row.escalation_expires_at,
         )
 
-    async def release(self, session_id: str) -> None:
+    async def get_escalated_sessions(self, *, service_code: str | None = None) -> list[SessionSnapshot]:
+        return [
+            row
+            for row in self.sessions.values()
+            if row.is_escalated and (service_code is None or row.service_code == service_code)
+        ]
+
+    async def release_if_escalated(self, session_id: str) -> EscalationReleaseOutcome | None:
+        row = self.sessions.get(session_id)
+        if row is None or not row.is_escalated:
+            return None
         self.release_calls.append(session_id)
-        self._replace(session_id, is_escalated=False, external_thread_id=None)
+        self._replace(
+            session_id,
+            is_escalated=False,
+            external_thread_id=None,
+            escalation_activity_at=None,
+            escalation_expires_at=None,
+        )
+        return EscalationReleaseOutcome(
+            status="released",
+            session_id=session_id,
+            external_thread_id=row.external_thread_id,
+            escalation_id=row.last_escalation_id,
+        )
 
     def roles(self, session_id: str = SESSION_ID) -> list[str]:
         return [message.role for message in self.messages if message.session_id == session_id]
@@ -242,6 +304,7 @@ class FakeOperatorBridge:
         self.opened: list[EscalationEvent] = []
         self.forwarded: list[tuple[str, str, str]] = []
         self.closed: list[str] = []
+        self.system_closed: list[tuple[str, str]] = []
         self.started = 0
         self.stopped = 0
 
@@ -260,6 +323,9 @@ class FakeOperatorBridge:
 
     async def close_ticket(self, thread_id: str) -> None:
         self.closed.append(thread_id)
+
+    async def close_ticket_by_system(self, thread_id: str, reason: str) -> None:
+        self.system_closed.append((thread_id, reason))
 
 
 class FakeWebSocket:
@@ -315,6 +381,7 @@ class FakeBot:
         self.messages: list[dict[str, Any]] = []
         self.closed_topics: list[tuple[int, int]] = []
         self.edited: list[tuple[int, int, str]] = []
+        self.edits: list[dict[str, Any]] = []
         self._next_thread = 900
 
     async def create_forum_topic(self, *, chat_id: int, name: str) -> Any:
@@ -331,6 +398,7 @@ class FakeBot:
 
     async def edit_message_text(self, *, chat_id: int, message_id: int, text: str, **kwargs: Any) -> None:
         self.edited.append((chat_id, message_id, text))
+        self.edits.append({"chat_id": chat_id, "message_id": message_id, "text": text, **kwargs})
 
 
 class FakeCallbackQuery:
@@ -354,6 +422,25 @@ def make_config(**overrides: Any) -> WebWidgetConfig:
     return WebWidgetConfig(**payload)
 
 
+def make_releaser(
+    *,
+    config: WebWidgetConfig | None = None,
+    repository: FakeChatRepository | None = None,
+    ai_runner: FakeAgentRunner | None = None,
+    bridge: OperatorBridge | None = None,
+    connections: ConnectionManager | None = None,
+) -> Any:
+    """Собирает реальный юзкейс освобождения сессии поверх фейков."""
+    return create_release_use_case(
+        config=FakeConfigManager(config),  # type: ignore[arg-type]
+        repository=repository or FakeChatRepository(),  # type: ignore[arg-type]
+        ai_runner=ai_runner or FakeAgentRunner(),
+        bridge=bridge or FakeOperatorBridge(),
+        connections=connections or ConnectionManager(),
+        service_code=SERVICE_CODE,
+    )
+
+
 def make_services(
     *,
     config: WebWidgetConfig | None = None,
@@ -362,15 +449,28 @@ def make_services(
     ai_runner: FakeAgentRunner | None = None,
     bridge: FakeOperatorBridge | None = None,
     connections: ConnectionManager | None = None,
+    releaser: Any = None,
     config_version: int = 3,
 ) -> WidgetServices:
+    repository = repository or FakeChatRepository()
+    ai_runner = ai_runner or FakeAgentRunner()
+    bridge = bridge or FakeOperatorBridge()
+    connections = connections or ConnectionManager()
     return WidgetServices(
         config=FakeConfigManager(config, is_active=is_active, config_version=config_version),
-        repository=repository or FakeChatRepository(),  # type: ignore[arg-type]
-        ai_runner=ai_runner or FakeAgentRunner(),  # type: ignore[arg-type]
-        bridge=bridge or FakeOperatorBridge(),  # type: ignore[arg-type]
-        connections=connections or ConnectionManager(),
+        repository=repository,  # type: ignore[arg-type]
+        ai_runner=ai_runner,  # type: ignore[arg-type]
+        bridge=bridge,  # type: ignore[arg-type]
+        connections=connections,
         service_code=SERVICE_CODE,
+        releaser=releaser
+        or make_releaser(
+            config=config,
+            repository=repository,
+            ai_runner=ai_runner,
+            bridge=bridge,
+            connections=connections,
+        ),
     )
 
 
@@ -445,23 +545,31 @@ def make_bridge(
     """Собирает мост с подменённым ``Bot`` и записывающими колбэками."""
     replies: list[tuple[str, str]] = []
     releases: list[str] = []
+    repository = repository or FakeChatRepository()
+    bridge_ref: list[TelegramForumBridge] = []
 
     async def record_reply(session_id: str, text: str) -> None:
         replies.append((session_id, text))
 
-    async def record_release(session_id: str) -> None:
+    async def record_release(session_id: str) -> bool:
+        """Повторяет поведение юзкейса: закрывает тикет и подтверждает освобождение."""
         releases.append(session_id)
+        session = repository.sessions.get(session_id)
+        if session is not None and session.external_thread_id is not None:
+            await bridge_ref[0].close_ticket_by_system(session.external_thread_id, "operator")
+        return True
 
     bridge = TelegramForumBridge(
         token=BOT_TOKEN,
         config_provider=FakeConfigManager(
             config or make_config(telegram_bridge={"operator_chat_id": OPERATOR_CHAT_ID})
         ),
-        repository=repository or FakeChatRepository(),  # type: ignore[arg-type]
+        repository=repository,  # type: ignore[arg-type]
         on_operator_reply=record_reply,
         on_operator_release=record_release,
         service_code=SERVICE_CODE,
     )
+    bridge_ref.append(bridge)
     bot = FakeBot()
     bridge._bot = bot  # type: ignore[assignment]
     return bridge, bot, replies, releases
@@ -1243,16 +1351,29 @@ def make_callbacks(
     config: WebWidgetConfig | None = None,
     repository: FakeChatRepository | None = None,
     ai_runner: FakeAgentRunner | None = None,
+    bridge: FakeOperatorBridge | None = None,
     connections: ConnectionManager | None = None,
+    releaser: Any = None,
+    timer: Any = None,
+    timeout_minutes: Any = None,
 ) -> tuple[OperatorCallbacks, FakeChatRepository, FakeAgentRunner, ConnectionManager]:
     repository = repository or FakeChatRepository()
     ai_runner = ai_runner or FakeAgentRunner()
+    bridge = bridge or FakeOperatorBridge()
     connections = connections or ConnectionManager()
     callbacks = OperatorCallbacks(
-        config=FakeConfigManager(config),
         repository=repository,  # type: ignore[arg-type]
-        ai_runner=ai_runner,
         connections=connections,
+        releaser=releaser
+        or make_releaser(
+            config=config,
+            repository=repository,
+            ai_runner=ai_runner,
+            bridge=bridge,
+            connections=connections,
+        ),
+        timer=timer,
+        timeout_minutes=timeout_minutes,
         service_code=SERVICE_CODE,
     )
     return callbacks, repository, ai_runner, connections
@@ -1341,19 +1462,21 @@ async def test_on_operator_release_resets_escalation_and_notifies() -> None:
 
 
 async def test_on_operator_release_tolerates_ai_runner_failure() -> None:
+    """Сбой ядра не снимает эскалацию: оператор или таймер повторят попытку."""
     repository = FakeChatRepository()
     repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
     ai_runner = FakeAgentRunner()
     ai_runner.raise_on_release = httpx.ConnectError("ai-runner is down")
     callbacks, repository, _, _ = make_callbacks(repository=repository, ai_runner=ai_runner)
 
-    await callbacks.on_operator_release(SESSION_ID)
+    released = await callbacks.on_operator_release(SESSION_ID)
 
+    assert released is False
     session = repository.sessions[SESSION_ID]
-    assert session.is_escalated is False
-    assert session.external_thread_id is None
+    assert session.is_escalated is True
+    assert session.external_thread_id == "901"
     assert session.last_escalation_id == 7
-    assert repository.roles() == ["system"]
+    assert repository.roles() == []
 
 
 async def test_on_operator_release_for_unknown_session_is_ignored() -> None:
@@ -1424,3 +1547,453 @@ async def test_escalation_for_unknown_session_is_ignored() -> None:
 
     assert bridge.opened == []
     assert repository.mark_calls == []
+
+
+# --- Отмена пользователем и автовозврат по таймауту ----------------------
+
+
+class FakeTimer:
+    """Фейк ``EscalationTimer``: запоминает запланированные сроки автовозврата."""
+
+    def __init__(self) -> None:
+        self.scheduled: list[tuple[str, int | None, datetime]] = []
+
+    async def schedule(
+        self,
+        *,
+        session_id: str,
+        escalation_id: int | None,
+        expected_expires_at: datetime,
+    ) -> None:
+        self.scheduled.append((session_id, escalation_id, expected_expires_at))
+
+
+def make_timeout_handler(
+    *,
+    repository: FakeChatRepository,
+    releaser: Any,
+    timer: FakeTimer,
+    ai_runner: FakeAgentRunner | None = None,
+    bridge: FakeOperatorBridge | None = None,
+    connections: ConnectionManager | None = None,
+    config: WebWidgetConfig | None = None,
+) -> EscalationTimeoutHandler:
+    return EscalationTimeoutHandler(
+        repository=repository,  # type: ignore[arg-type]
+        timer=timer,
+        releaser=releaser,
+        clock=lambda: NOW,
+        service_code=SERVICE_CODE,
+    )
+
+
+def make_timeout_message(*, escalation_id: int = 7, expected_expires_at: datetime = NOW) -> EscalationTimeoutMessage:
+    return EscalationTimeoutMessage(
+        session_id=SESSION_ID,
+        service_code=SERVICE_CODE,
+        escalation_id=escalation_id,
+        expected_expires_at=expected_expires_at,
+    )
+
+
+def test_widget_config_exposes_user_cancel_settings() -> None:
+    config = make_config(allow_user_cancel_escalation=False, user_cancel_notice="Отменено")
+    services = make_services(config=config)
+    with TestClient(make_app(services)) as client:
+        payload = client.get("/widget/config", headers={"origin": ALLOWED_ORIGIN}).json()
+
+    assert payload["allow_user_cancel_escalation"] is False
+    assert payload["user_cancel_notice"] == "Отменено"
+    assert payload["timeout_release_notice"] == WebWidgetConfig().timeout_release_notice
+
+
+async def test_websocket_cancel_escalation_releases_session() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    bridge = FakeOperatorBridge()
+    connections = ConnectionManager()
+    services = make_services(
+        config=make_config(user_cancel_notice="Вы отменили вызов"),
+        repository=repository,
+        bridge=bridge,
+        connections=connections,
+    )
+    socket = FakeWebSocket(services=services, incoming=[{"type": "cancel_escalation"}])
+
+    await chat(socket, SESSION_ID)  # type: ignore[arg-type]
+
+    session = repository.sessions[SESSION_ID]
+    assert session.is_escalated is False
+    assert session.external_thread_id is None
+    assert session.last_escalation_id == 7
+    assert bridge.system_closed == [("901", "user_cancel")]
+    assert [item["content"] for item in socket.payloads("message")] == ["Вы отменили вызов"]
+    assert socket.payloads("escalation_state")[-1]["is_escalated"] is False
+
+
+async def test_websocket_cancel_is_ignored_when_disabled() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    services = make_services(
+        config=make_config(allow_user_cancel_escalation=False),
+        repository=repository,
+    )
+    socket = FakeWebSocket(services=services, incoming=[{"type": "cancel_escalation"}])
+
+    await chat(socket, SESSION_ID)  # type: ignore[arg-type]
+
+    assert repository.sessions[SESSION_ID].is_escalated is True
+    assert socket.payloads("notice")[0]["level"] == "warning"
+
+
+def test_cancel_escalation_endpoint_releases_session() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    bridge = FakeOperatorBridge()
+    services = make_services(
+        config=make_config(user_cancel_notice="Отмена принята"),
+        repository=repository,
+        bridge=bridge,
+    )
+    with TestClient(make_app(services)) as client:
+        response = client.post(
+            f"/api/sessions/{SESSION_ID}/cancel-escalation",
+            headers={"origin": ALLOWED_ORIGIN},
+        )
+
+    assert response.status_code == 200
+    assert response.json() == {"session_id": SESSION_ID, "status": "released"}
+    assert response.headers["access-control-allow-origin"] == ALLOWED_ORIGIN
+    assert repository.sessions[SESSION_ID].is_escalated is False
+    assert bridge.system_closed == [("901", "user_cancel")]
+
+
+def test_cancel_escalation_endpoint_rejects_foreign_origin() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    services = make_services(config=make_config(), repository=repository)
+    with TestClient(make_app(services)) as client:
+        response = client.post(
+            f"/api/sessions/{SESSION_ID}/cancel-escalation",
+            headers={"origin": "https://evil.example"},
+        )
+
+    assert response.status_code == 403
+    assert repository.sessions[SESSION_ID].is_escalated is True
+
+
+def test_cancel_escalation_endpoint_respects_config_flag() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    services = make_services(
+        config=make_config(allow_user_cancel_escalation=False),
+        repository=repository,
+    )
+    with TestClient(make_app(services)) as client:
+        response = client.post(
+            f"/api/sessions/{SESSION_ID}/cancel-escalation",
+            headers={"origin": ALLOWED_ORIGIN},
+        )
+
+    assert response.status_code == 403
+    assert response.json() == {"detail": "user cancel is disabled"}
+    assert repository.sessions[SESSION_ID].is_escalated is True
+
+
+async def test_expired_escalation_is_released_on_incoming_message() -> None:
+    """Ленивая страховка: просроченный срок возвращает диалог ассистенту до вызова агента."""
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="901",
+        last_escalation_id=7,
+        escalation_activity_at=NOW - timedelta(minutes=40),
+        escalation_expires_at=NOW - timedelta(minutes=10),
+    )
+    bridge = FakeOperatorBridge()
+    ai_runner = FakeAgentRunner()
+    services = make_services(
+        config=make_config(timeout_release_notice="Оператор не подключился"),
+        repository=repository,
+        ai_runner=ai_runner,
+        bridge=bridge,
+    )
+    socket = FakeWebSocket(services=services, incoming=[{"type": "message", "text": "Ау?"}])
+
+    await chat(socket, SESSION_ID)  # type: ignore[arg-type]
+
+    assert repository.sessions[SESSION_ID].is_escalated is False
+    assert bridge.system_closed == [("901", "timeout")]
+    assert bridge.forwarded == []
+    assert [call["prompt"] for call in ai_runner.run_calls] == ["Ау?"]
+    assert "Оператор не подключился" in repository.contents()
+
+
+async def test_active_escalation_still_forwards_message_to_operator() -> None:
+    now = datetime.now(UTC)
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="901",
+        last_escalation_id=7,
+        escalation_activity_at=now,
+        escalation_expires_at=now + timedelta(minutes=30),
+    )
+    bridge = FakeOperatorBridge()
+    ai_runner = FakeAgentRunner()
+    services = make_services(repository=repository, ai_runner=ai_runner, bridge=bridge)
+    socket = FakeWebSocket(services=services, incoming=[{"type": "message", "text": "Оператор, вы здесь?"}])
+
+    await chat(socket, SESSION_ID)  # type: ignore[arg-type]
+
+    assert bridge.forwarded == [("901", "Оператор, вы здесь?", "Иван Петров")]
+    assert ai_runner.run_calls == []
+
+
+async def test_timeout_handler_releases_when_deadline_passed() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="901",
+        last_escalation_id=7,
+        escalation_expires_at=NOW,
+    )
+    bridge = FakeOperatorBridge()
+    timer = FakeTimer()
+    services = make_services(
+        config=make_config(timeout_release_notice="Время вышло"),
+        repository=repository,
+        bridge=bridge,
+    )
+    handler = make_timeout_handler(repository=repository, releaser=services.releaser, timer=timer)
+
+    await handler.on_timeout(make_timeout_message())
+
+    assert repository.sessions[SESSION_ID].is_escalated is False
+    assert bridge.system_closed == [("901", "timeout")]
+    assert timer.scheduled == []
+
+
+async def test_timeout_handler_reschedules_newer_deadline() -> None:
+    future = NOW + timedelta(minutes=5)
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="901",
+        last_escalation_id=7,
+        escalation_expires_at=future,
+    )
+    timer = FakeTimer()
+    services = make_services(repository=repository)
+    handler = make_timeout_handler(repository=repository, releaser=services.releaser, timer=timer)
+
+    await handler.on_timeout(make_timeout_message(expected_expires_at=future))
+
+    assert repository.sessions[SESSION_ID].is_escalated is True
+    assert timer.scheduled == [(SESSION_ID, 7, future)]
+
+
+async def test_timeout_handler_ignores_released_session() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=False, last_escalation_id=7)
+    timer = FakeTimer()
+    services = make_services(repository=repository)
+    handler = make_timeout_handler(repository=repository, releaser=services.releaser, timer=timer)
+
+    await handler.on_timeout(make_timeout_message())
+
+    assert repository.release_calls == []
+    assert timer.scheduled == []
+
+
+async def test_apply_timeout_config_disables_autoreturn() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="901",
+        last_escalation_id=7,
+        escalation_activity_at=NOW,
+        escalation_expires_at=NOW + timedelta(minutes=30),
+    )
+    timer = FakeTimer()
+    services = make_services(repository=repository)
+    handler = make_timeout_handler(repository=repository, releaser=services.releaser, timer=timer)
+
+    await handler.apply_timeout_config(None)
+
+    assert repository.expires_calls == [(SESSION_ID, None)]
+    assert repository.sessions[SESSION_ID].escalation_expires_at is None
+    assert timer.scheduled == []
+
+
+async def test_apply_timeout_config_reschedules_open_escalations() -> None:
+    now = datetime.now(UTC)
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="901",
+        last_escalation_id=7,
+        escalation_activity_at=now,
+        escalation_expires_at=now + timedelta(minutes=60),
+    )
+    timer = FakeTimer()
+    services = make_services(repository=repository)
+    handler = make_timeout_handler(repository=repository, releaser=services.releaser, timer=timer)
+
+    await handler.apply_timeout_config(15)
+
+    expected = now + timedelta(minutes=15)
+    assert repository.sessions[SESSION_ID].escalation_expires_at == expected
+    assert timer.scheduled == [(SESSION_ID, 7, expected)]
+
+
+async def test_apply_timeout_config_releases_expired_escalations() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="901",
+        last_escalation_id=7,
+        escalation_activity_at=NOW - timedelta(hours=2),
+        escalation_expires_at=NOW + timedelta(hours=1),
+    )
+    bridge = FakeOperatorBridge()
+    timer = FakeTimer()
+    services = make_services(
+        config=make_config(timeout_release_notice="Время вышло"),
+        repository=repository,
+        bridge=bridge,
+    )
+    handler = make_timeout_handler(repository=repository, releaser=services.releaser, timer=timer)
+
+    await handler.apply_timeout_config(30)
+
+    assert repository.sessions[SESSION_ID].is_escalated is False
+    assert bridge.system_closed == [("901", "timeout")]
+    assert timer.scheduled == []
+
+
+async def test_escalation_schedules_timeout_timer() -> None:
+    repository = FakeChatRepository()
+    repository.add_session()
+    bridge = FakeOperatorBridge(thread_ids=["901"])
+    timer = FakeTimer()
+    handler = EscalationHandler(
+        repository=repository,
+        bridge=bridge,
+        timer=timer,
+        timeout_minutes=lambda: 30,
+        service_code=SERVICE_CODE,
+    )
+
+    await handler.on_escalation(make_event(7))
+
+    assert timer.scheduled == [(SESSION_ID, 7, NOW + timedelta(minutes=30))]
+
+
+async def test_escalation_without_timeout_does_not_schedule() -> None:
+    repository = FakeChatRepository()
+    repository.add_session()
+    bridge = FakeOperatorBridge(thread_ids=["901"])
+    timer = FakeTimer()
+    handler = EscalationHandler(
+        repository=repository,
+        bridge=bridge,
+        timer=timer,
+        timeout_minutes=lambda: None,
+        service_code=SERVICE_CODE,
+    )
+
+    await handler.on_escalation(make_event(7))
+
+    assert timer.scheduled == []
+    assert repository.sessions[SESSION_ID].escalation_expires_at is None
+
+
+async def test_operator_reply_extends_escalation_deadline() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="901",
+        last_escalation_id=7,
+        escalation_activity_at=NOW - timedelta(minutes=10),
+        escalation_expires_at=NOW + timedelta(minutes=20),
+    )
+    timer = FakeTimer()
+    callbacks, repository, _, _ = make_callbacks(
+        repository=repository,
+        timer=timer,
+        timeout_minutes=lambda: 30,
+    )
+
+    await callbacks.on_operator_reply(SESSION_ID, "Я на связи")
+
+    assert repository.touch_calls == [(SESSION_ID, 30)]
+    assert repository.sessions[SESSION_ID].escalation_expires_at == NOW + timedelta(minutes=30)
+    assert timer.scheduled == [(SESSION_ID, 7, NOW + timedelta(minutes=30))]
+
+
+async def test_bridge_close_ticket_by_system_edits_single_chat_card() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="msg:1001",
+        last_escalation_id=7,
+    )
+    bridge, bot, _, _ = make_bridge(config=make_single_chat_config(), repository=repository)
+    await bridge.open_ticket(make_event(7))
+
+    await bridge.close_ticket_by_system("msg:1001", "timeout")
+
+    assert bot.closed_topics == []
+    assert len(bot.edited) == 1
+    _, message_id, text = bot.edited[0]
+    assert message_id == 1001
+    assert "закрыт по таймауту" in text
+    assert "msg:1001" not in bridge._active_single_chat_tickets
+
+
+async def test_bridge_close_ticket_by_system_posts_notice_and_closes_topic() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    bridge, bot, _, _ = make_bridge(repository=repository)
+
+    await bridge.close_ticket_by_system("901", "user_cancel")
+
+    assert bot.closed_topics == [(OPERATOR_CHAT_ID, 901)]
+    assert bot.messages[-1]["message_thread_id"] == 901
+    assert "отменил вызов оператора" in bot.messages[-1]["text"]
+
+
+async def test_use_case_release_user_cancel_edits_card_and_removes_release_button() -> None:
+    """Регрессия: ``user_cancel`` через реальный юзкейс снимает кнопку с карточки ``msg:<id>``."""
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="msg:28",
+        last_escalation_id=8,
+    )
+    bridge, bot, _, _ = make_bridge(config=make_single_chat_config(), repository=repository)
+    releaser = make_releaser(config=make_single_chat_config(), repository=repository, bridge=bridge)
+
+    outcome = await releaser.release(SESSION_ID, "user_cancel")
+
+    assert outcome.status == "released"
+    # Тред из БД обязан дойти до моста до обнуления колонки.
+    assert outcome.external_thread_id == "msg:28"
+    assert repository.sessions[SESSION_ID].external_thread_id is None
+    assert len(bot.edits) == 1
+    edit = bot.edits[0]
+    assert (edit["chat_id"], edit["message_id"]) == (OPERATOR_CHAT_ID, 28)
+    assert edit["reply_markup"].inline_keyboard == []
+    assert "Клиент отменил вызов оператора" in edit["text"]
+    assert "msg:28" not in bridge._active_single_chat_tickets

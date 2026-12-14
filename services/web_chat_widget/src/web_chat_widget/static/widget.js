@@ -56,6 +56,17 @@
     ".bubble.system { align-self: center; background: #fef3c7; color: #92400e; font-size: 13px; text-align: center; }",
     ".role { font-size: 11px; font-weight: 600; text-transform: uppercase; opacity: .7; margin-bottom: 2px; }",
     ".status { padding: 0 14px; font-size: 12px; color: #6b7280; min-height: 16px; }",
+    ".esc-bar {",
+    "  display: flex; align-items: center; gap: 8px; margin: 0 12px 8px; padding: 8px 10px;",
+    "  background: #fef3c7; color: #92400e; border-radius: 10px; font-size: 12px;",
+    "}",
+    ".esc-bar[hidden] { display: none; }",
+    ".esc-bar .esc-text { flex: 1; }",
+    ".esc-bar button {",
+    "  border: none; border-radius: 8px; padding: 5px 8px; cursor: pointer;",
+    "  background: #92400e; color: #fff; font-size: 12px; font-weight: 600;",
+    "}",
+    ".esc-bar button[hidden] { display: none; }",
     ".composer { display: flex; gap: 8px; padding: 10px 12px 14px; background: #fff; }",
     ".composer textarea {",
     "  flex: 1; resize: none; max-height: 96px; padding: 9px 11px; font-size: 14px; color: #111827;",
@@ -73,6 +84,10 @@
     '  <div class="header"><span class="title">Онлайн-консультант</span>',
     '    <button class="close" type="button" aria-label="Закрыть чат">×</button></div>',
     '  <div class="messages" role="log" aria-live="polite"></div>',
+    '  <div class="esc-bar" hidden>',
+    '    <span class="esc-text">Подключаю оператора…</span>',
+    '    <button class="esc-cancel" type="button">Отменить и вернуться к ассистенту</button>',
+    "  </div>",
     '  <div class="status"></div>',
     '  <form class="composer">',
     '    <textarea rows="1" placeholder="Введите сообщение…" aria-label="Сообщение"></textarea>',
@@ -86,7 +101,10 @@
   var titleEl = shadow.querySelector(".title");
   var messagesEl = shadow.querySelector(".messages");
   var statusEl = shadow.querySelector(".status");
+  var escalationBar = shadow.querySelector(".esc-bar");
+  var cancelEscalationButton = shadow.querySelector(".esc-cancel");
   var form = shadow.querySelector(".composer");
+  var escalated = false;
   var input = form.querySelector("textarea");
   var submitButton = form.querySelector("button");
   var closeButton = shadow.querySelector(".close");
@@ -114,6 +132,12 @@
 
   function setStatus(text) {
     statusEl.textContent = text || "";
+  }
+
+  function setEscalated(value) {
+    escalated = Boolean(value);
+    escalationBar.hidden = !escalated;
+    cancelEscalationButton.hidden = !(escalated && config && config.allow_user_cancel_escalation);
   }
 
   function scrollToBottom() {
@@ -155,6 +179,7 @@
       if (!frame.messages || !frame.messages.length) {
         showWelcome();
       }
+      setEscalated(Boolean(frame.is_escalated));
       if (frame.is_escalated) {
         setStatus("Диалог ведёт оператор");
       }
@@ -163,6 +188,10 @@
     }
     if (frame.type === "message") {
       renderMessage(frame);
+      return;
+    }
+    if (frame.type === "escalation_state") {
+      setEscalated(Boolean(frame.is_escalated));
       return;
     }
     if (frame.type === "notice") {
@@ -189,6 +218,7 @@
     shadow.host.style.setProperty("--accent", data.accent_color || "#2563eb");
     document.title = document.title || data.widget_title || "";
     setComposerEnabled(Boolean(data.is_active));
+    setEscalated(escalated);
     if (!data.is_active) {
       addBubble("system", data.maintenance_message, {});
       setStatus("Чат временно недоступен");
@@ -301,6 +331,16 @@
 
   launcher.addEventListener("click", openPanel);
   closeButton.addEventListener("click", closePanel);
+
+  cancelEscalationButton.addEventListener("click", function () {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      setStatus("Нет соединения, подождите…");
+      return;
+    }
+    socket.send(JSON.stringify({ type: "cancel_escalation" }));
+    setEscalated(false);
+    setStatus("");
+  });
 
   window.addEventListener("beforeunload", function () {
     unloading = true;

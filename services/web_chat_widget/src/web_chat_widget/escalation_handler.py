@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from datetime import datetime
 
+from ai_runner_client.escalation_timeout import EscalationTimer
 from ai_runner_client.schemas import EscalationEvent
 from web_chat_widget.bridges.base import OperatorBridge
 from web_chat_widget.repository import ChatSessionStore
@@ -18,7 +21,8 @@ class EscalationHandler:
       * событие с ``escalation_id <= last_escalation_id`` подтверждается без вызова моста;
       * при уже открытой эскалации с ``external_thread_id`` тред переиспользуется;
       * снимок тикета (``bridge_type``, ``external_thread_id``, ``last_escalation_id``)
-        сохраняется одной транзакцией репозитория.
+        сохраняется одной транзакцией репозитория;
+      * при включённом автовозврате ставится отложенный таймер RabbitMQ.
     """
 
     def __init__(
@@ -26,10 +30,14 @@ class EscalationHandler:
         *,
         repository: ChatSessionStore,
         bridge: OperatorBridge,
+        timer: EscalationTimer | None = None,
+        timeout_minutes: Callable[[], int | None] | None = None,
         service_code: str | None = None,
     ) -> None:
         self._repository = repository
         self._bridge = bridge
+        self._timer = timer
+        self._timeout_minutes = timeout_minutes or (lambda: None)
         self._service_code = service_code
 
     async def on_escalation(self, event: EscalationEvent) -> None:
@@ -62,21 +70,25 @@ class EscalationHandler:
                     "escalation_id": event.escalation_id,
                 },
             )
-            await self._repository.mark_escalated(
+            expires_at = await self._repository.mark_escalated(
                 event.session_id,
                 bridge_type=session.bridge_type or self._bridge.bridge_type,
                 external_thread_id=session.external_thread_id,
                 escalation_id=event.escalation_id,
+                timeout_minutes=self._timeout_minutes(),
             )
+            await self._schedule_timeout(event.session_id, event.escalation_id, expires_at)
             return
 
         thread_id = await self._bridge.open_ticket(event)
-        await self._repository.mark_escalated(
+        expires_at = await self._repository.mark_escalated(
             event.session_id,
             bridge_type=self._bridge.bridge_type,
             external_thread_id=thread_id,
             escalation_id=event.escalation_id,
+            timeout_minutes=self._timeout_minutes(),
         )
+        await self._schedule_timeout(event.session_id, event.escalation_id, expires_at)
         logger.info(
             "escalation ticket created",
             extra={
@@ -85,4 +97,18 @@ class EscalationHandler:
                 "escalation_id": event.escalation_id,
                 "external_thread_id": thread_id,
             },
+        )
+
+    async def _schedule_timeout(
+        self,
+        session_id: str,
+        escalation_id: int,
+        expires_at: datetime | None,
+    ) -> None:
+        if self._timer is None or expires_at is None:
+            return
+        await self._timer.schedule(
+            session_id=session_id,
+            escalation_id=escalation_id,
+            expected_expires_at=expires_at,
         )

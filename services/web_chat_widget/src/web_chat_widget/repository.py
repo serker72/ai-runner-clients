@@ -3,12 +3,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol
 
-from sqlalchemy import ColumnElement, desc, select
+from sqlalchemy import ColumnElement, desc, select, update
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
+from sqlalchemy.sql.dml import Update
 
+from ai_runner_client.escalation_release import EscalationReleaseOutcome
+from ai_runner_client.escalation_timeout import TimeoutSessionState
 from web_chat_widget.models import ChatMessage, ChatSession
 
 DEFAULT_HISTORY_LIMIT = 50
@@ -28,6 +31,8 @@ class SessionSnapshot:
     bridge_type: str | None
     external_thread_id: str | None
     last_escalation_id: int | None
+    escalation_activity_at: datetime | None = None
+    escalation_expires_at: datetime | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -60,7 +65,8 @@ class ChatSessionStore(Protocol):
         bridge_type: str | None,
         external_thread_id: str | None,
         escalation_id: int,
-    ) -> None: ...
+        timeout_minutes: int | None = None,
+    ) -> datetime | None: ...
 
 
 def to_session_snapshot(row: ChatSession) -> SessionSnapshot:
@@ -74,6 +80,8 @@ def to_session_snapshot(row: ChatSession) -> SessionSnapshot:
         bridge_type=row.bridge_type,
         external_thread_id=row.external_thread_id,
         last_escalation_id=row.last_escalation_id,
+        escalation_activity_at=row.escalation_activity_at,
+        escalation_expires_at=row.escalation_expires_at,
     )
 
 
@@ -85,6 +93,45 @@ def to_message_snapshot(row: ChatMessage) -> MessageSnapshot:
         role=row.role,
         content=row.content,
         created_at=row.created_at,
+    )
+
+
+def escalation_deadline(now: datetime, timeout_minutes: int | None) -> datetime | None:
+    """Считает срок автовозврата (``None`` — автовозврат выключен)."""
+    if timeout_minutes is None:
+        return None
+    return now + timedelta(minutes=timeout_minutes)
+
+
+def build_release_statement(session_id: str) -> Update:
+    """``UPDATE ... RETURNING`` со снимком сессии, снятым ДО обнуления треда.
+
+    PostgreSQL отдаёт в ``RETURNING`` значения *после* обновления, поэтому
+    ``external_thread_id``/``last_escalation_id`` читаются из CTE, вычисленного
+    на момент начала запроса: иначе закрывать было бы нечего (``NULL``).
+    Повторная проверка ``is_escalated`` в ``UPDATE`` сохраняет идемпотентность:
+    проигравший гонку вызов не обновит строку и получит пустой результат.
+    """
+    snapshot = (
+        select(
+            ChatSession.session_id.label("session_id"),
+            ChatSession.external_thread_id.label("external_thread_id"),
+            ChatSession.last_escalation_id.label("last_escalation_id"),
+        )
+        .where(ChatSession.session_id == session_id, ChatSession.is_escalated.is_(True))
+        .cte("released_session")
+    )
+    return (
+        update(ChatSession)
+        .where(ChatSession.session_id == snapshot.c.session_id, ChatSession.is_escalated.is_(True))
+        .values(
+            is_escalated=False,
+            external_thread_id=None,
+            escalation_activity_at=None,
+            escalation_expires_at=None,
+        )
+        .returning(snapshot.c.external_thread_id, snapshot.c.last_escalation_id)
+        .execution_options(synchronize_session=False)
     )
 
 
@@ -141,6 +188,27 @@ class ChatRepository:
             )
             return to_session_snapshot(row) if row is not None else None
 
+    async def get_timeout_state(self, session_id: str) -> TimeoutSessionState | None:
+        """Минимальный срез сессии для решения по таймеру автовозврата."""
+        async with self._sessions() as session:
+            row = await self._select_session(session, ChatSession.session_id == session_id)
+            if row is None:
+                return None
+            return TimeoutSessionState(
+                is_escalated=row.is_escalated,
+                escalation_id=row.last_escalation_id,
+                escalation_expires_at=row.escalation_expires_at,
+            )
+
+    async def get_escalated_sessions(self, *, service_code: str | None = None) -> list[SessionSnapshot]:
+        """Все активные эскалированные сессии (для пересчёта таймеров после hot-reload)."""
+        async with self._sessions() as session:
+            stmt = select(ChatSession).where(ChatSession.is_escalated.is_(True))
+            if service_code is not None:
+                stmt = stmt.where(ChatSession.service_code == service_code)
+            result = await session.execute(stmt)
+            return [to_session_snapshot(row) for row in result.scalars().all()]
+
     async def touch_session(
         self,
         session_id: str,
@@ -173,24 +241,66 @@ class ChatRepository:
         bridge_type: str | None,
         external_thread_id: str | None,
         escalation_id: int,
-    ) -> None:
-        """В одной транзакции фиксирует открытый тикет и ``last_escalation_id``."""
+        timeout_minutes: int | None = None,
+    ) -> datetime | None:
+        """Фиксирует открытый тикет, точку отсчёта TTL и возвращает срок автовозврата."""
+        now = datetime.now(UTC)
+        expires_at = escalation_deadline(now, timeout_minutes)
         async with self._sessions() as session:
             row = await self._require_session(session, session_id)
             row.is_escalated = True
             row.bridge_type = bridge_type
             row.external_thread_id = external_thread_id
+            row.escalation_activity_at = now
+            row.escalation_expires_at = expires_at
             if row.last_escalation_id is None or escalation_id >= row.last_escalation_id:
                 row.last_escalation_id = escalation_id
             await session.commit()
+        return expires_at
 
-    async def release(self, session_id: str) -> None:
-        """Снимает эскалацию, сохраняя ``last_escalation_id`` (защита от дублей)."""
+    async def touch_escalation(self, session_id: str, *, timeout_minutes: int | None) -> datetime | None:
+        """Продлевает ожидание после ответа оператора и возвращает новый срок автовозврата."""
+        now = datetime.now(UTC)
+        expires_at = escalation_deadline(now, timeout_minutes)
+        async with self._sessions() as session:
+            result = await session.execute(
+                update(ChatSession)
+                .where(ChatSession.session_id == session_id, ChatSession.is_escalated.is_(True))
+                .values(escalation_activity_at=now, escalation_expires_at=expires_at)
+                .returning(ChatSession.session_id)
+                .execution_options(synchronize_session=False)
+            )
+            updated = result.first()
+            await session.commit()
+        return expires_at if updated is not None else None
+
+    async def set_escalation_expires_at(self, session_id: str, expires_at: datetime | None) -> None:
+        """Перезаписывает срок автовозврата (``None`` — автовозврат выключен)."""
         async with self._sessions() as session:
             row = await self._require_session(session, session_id)
-            row.is_escalated = False
-            row.external_thread_id = None
+            row.escalation_expires_at = expires_at
             await session.commit()
+
+    async def release_if_escalated(self, session_id: str) -> EscalationReleaseOutcome | None:
+        """Атомарно возвращает сессию в AI-режим, если она всё ещё эскалирована.
+
+        Условный ``UPDATE ... WHERE is_escalated`` гарантирует, что при
+        одновременной отмене пользователем, возврате оператором и срабатывании
+        таймера побочные эффекты (уведомление, закрытие тикета) выполнит ровно
+        один вызов — остальные получат ``None``.
+        """
+        async with self._sessions() as session:
+            result = await session.execute(build_release_statement(session_id))
+            row = result.first()
+            await session.commit()
+        if row is None:
+            return None
+        return EscalationReleaseOutcome(
+            status="released",
+            session_id=session_id,
+            external_thread_id=row[0],
+            escalation_id=row[1],
+        )
 
     async def add_message(self, session_id: str, *, role: MessageRole, content: str) -> MessageSnapshot:
         """Сохраняет сообщение диалога (``session_id`` обязан существовать: FK)."""

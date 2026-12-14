@@ -13,12 +13,15 @@ from aiogram.exceptions import TelegramAPIError
 from aiogram.types import CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message
 from pydantic import SecretStr
 
+from ai_runner_client.escalation_release import ReleaseReason
 from ai_runner_client.schemas import EscalationEvent
 from ai_runner_client.settings import secret_value
 from ai_runner_client.telegram import create_telegram_bot
 from web_chat_widget.bridges.base import OperatorReleaseCallback, OperatorReplyCallback, SessionLookup
 from web_chat_widget.formatting import (
     format_release_card,
+    format_system_close_notice,
+    format_system_closed_card,
     format_ticket_card,
     format_topic_name,
     format_visitor_message,
@@ -187,6 +190,14 @@ class TelegramForumBridge:
         chat_id = config.telegram_bridge.operator_chat_id if config is not None else None
         target_kind, numeric_id = _parse_external_target(thread_id)
         if chat_id is None or numeric_id is None:
+            logger.warning(
+                "cannot close ticket: bridge is not configured or thread id is invalid",
+                extra={
+                    "service_code": self._service_code,
+                    "external_thread_id": thread_id,
+                    "operator_chat_id": chat_id,
+                },
+            )
             return
         if target_kind == "message":
             self._forget_single_chat_ticket(thread_id)
@@ -201,6 +212,89 @@ class TelegramForumBridge:
                 "cannot close forum topic",
                 extra={"service_code": self._service_code, "topic_id": numeric_id},
             )
+
+    async def close_ticket_by_system(self, thread_id: str, reason: ReleaseReason) -> None:
+        """Помечает тикет закрытым по инициативе системы и убирает кнопку возврата.
+
+        * единый чат (``msg:<id>``) — карточка редактируется, кнопка снимается,
+          внутренние маппинги тикета очищаются;
+        * Forum Topic — в ветку отправляется сервисное сообщение, затем ветка
+          закрывается штатным ``close_forum_topic``.
+        """
+        config = self._config
+        chat_id = config.telegram_bridge.operator_chat_id if config is not None else None
+        target_kind, numeric_id = _parse_external_target(thread_id)
+        if chat_id is None or numeric_id is None:
+            logger.warning(
+                "cannot close ticket: bridge is not configured or thread id is invalid",
+                extra={
+                    "service_code": self._service_code,
+                    "external_thread_id": thread_id,
+                    "reason": reason,
+                    "operator_chat_id": chat_id,
+                },
+            )
+            return
+
+        if target_kind == "message":
+            self._forget_single_chat_ticket(thread_id)
+            if reason == "operator":
+                # Карточку при возврате оператором редактирует обработчик кнопки.
+                logger.debug(
+                    "closed ticket card is edited by operator handler, system edit skipped",
+                    extra={
+                        "service_code": self._service_code,
+                        "message_id": numeric_id,
+                        "reason": reason,
+                    },
+                )
+                return
+            try:
+                await self._bot.edit_message_text(
+                    chat_id=chat_id,
+                    message_id=numeric_id,
+                    text=format_system_closed_card(reason),
+                    parse_mode=ParseMode.HTML,
+                    # Пустая клавиатура снимает кнопку возврата диалога.
+                    reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
+                )
+            except TelegramAPIError:
+                logger.warning(
+                    "cannot edit closed ticket card",
+                    extra={"service_code": self._service_code, "message_id": numeric_id},
+                )
+            else:
+                logger.info(
+                    "closed ticket card edited, release button removed",
+                    extra={
+                        "service_code": self._service_code,
+                        "message_id": numeric_id,
+                        "reason": reason,
+                    },
+                )
+            return
+
+        try:
+            await self._bot.send_message(
+                chat_id=chat_id,
+                text=format_system_close_notice(reason),
+                message_thread_id=numeric_id,
+                parse_mode=ParseMode.HTML,
+            )
+        except TelegramAPIError:
+            logger.warning(
+                "cannot send system close notice",
+                extra={"service_code": self._service_code, "topic_id": numeric_id},
+            )
+        await self.close_ticket(thread_id)
+        logger.info(
+            "closed forum topic by system",
+            extra={
+                "service_code": self._service_code,
+                "topic_id": numeric_id,
+                "reason": reason,
+            },
+        )
 
     # --- обработчики группы -----------------------------------------------
 
@@ -293,8 +387,11 @@ class TelegramForumBridge:
             await callback.answer()
             return
 
-        await self._on_operator_release(session.session_id)
-        await self.close_ticket(external_id)
+        released = await self._on_operator_release(session.session_id)
+        if not released:
+            # Сессию уже освободили отмена клиента или таймаут — карточку не перезаписываем.
+            await callback.answer("Диалог уже возвращён ассистенту")
+            return
         with contextlib.suppress(TelegramAPIError):
             await self._bot.edit_message_text(
                 chat_id=chat_id,

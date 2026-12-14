@@ -11,6 +11,7 @@ from fastapi import FastAPI
 from ai_runner_client.config_manager import DynamicConfigManager
 from ai_runner_client.db.base import create_session_factory
 from ai_runner_client.escalation_consumer import EscalationConsumer
+from ai_runner_client.escalation_timeout import EscalationTimeoutBroker, EscalationTimeoutMessage
 from ai_runner_client.http_client import AiRunnerClient
 from ai_runner_client.logging import configure_logging
 from ai_runner_client.settings import secret_value
@@ -18,16 +19,17 @@ from web_chat_widget.bridges import create_operator_bridge
 from web_chat_widget.connection_manager import ConnectionManager
 from web_chat_widget.env_settings import WebWidgetEnvSettings
 from web_chat_widget.escalation_handler import EscalationHandler
+from web_chat_widget.release import EscalationTimeoutHandler, create_release_use_case
 from web_chat_widget.repository import ChatRepository
 from web_chat_widget.routes import OperatorCallbacks, WidgetServices, router
-from web_chat_widget.widget_config import WebWidgetConfig
+from web_chat_widget.widget_config import WebWidgetConfig, effective_timeout_minutes
 
 logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-    """Поднимает логирование, БД, hot-reload конфига, консьюмер эскалаций и мост.
+    """Поднимает логирование, БД, hot-reload конфига, консьюмеры эскалаций/таймеров и мост.
 
     Останавливает всё в обратном порядке: сначала перестают приходить события,
     затем закрываются сокеты и внешние клиенты.
@@ -46,33 +48,73 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         base_url=settings.ai_runner_base_url,
         api_key=settings.ai_runner_api_key,
     )
+    # Поздняя привязка: консьюмер таймеров ссылается на обработчик, который сам
+    # ссылается на брокер — цикл разрывается присваиванием после сборки.
+    timeout_handler_ref: list[EscalationTimeoutHandler] = []
+
+    async def _on_timeout(message: EscalationTimeoutMessage) -> None:
+        if timeout_handler_ref:
+            await timeout_handler_ref[0].on_timeout(message)
+
+    def _timeout_minutes() -> int | None:
+        current = config_manager.current_config or WebWidgetConfig()
+        return effective_timeout_minutes(current.escalation_timeout_minutes)
+
+    async def _on_config_reloaded(config: WebWidgetConfig) -> None:
+        if timeout_handler_ref:
+            await timeout_handler_ref[0].apply_timeout_config(config.escalation_timeout_minutes)
+
     config_manager = DynamicConfigManager[WebWidgetConfig](
         client=ai_runner,
         service_code=settings.service_code,
         display_name=settings.display_name,
         config_model=WebWidgetConfig,
         rabbitmq_url=settings.rabbitmq_url,
+        on_reloaded=_on_config_reloaded,
     )
     connections = ConnectionManager()
-    callbacks = OperatorCallbacks(
-        config=config_manager,
-        repository=repository,
-        ai_runner=ai_runner,
-        connections=connections,
+    timeout_broker = EscalationTimeoutBroker(
         service_code=settings.service_code,
+        rabbitmq_url=settings.rabbitmq_url,
+        on_timeout=_on_timeout,
     )
     bridge = create_operator_bridge(
         config_provider=config_manager,
         repository=repository,
         token=settings.operator_tg_bot_token,
-        on_operator_reply=callbacks.on_operator_reply,
-        on_operator_release=callbacks.on_operator_release,
+        on_operator_reply=lambda session_id, text: callbacks.on_operator_reply(session_id, text),
+        on_operator_release=lambda session_id: callbacks.on_operator_release(session_id),
         proxy_url=settings.telegram_proxy_url,
+        service_code=settings.service_code,
+    )
+    releaser = create_release_use_case(
+        config=config_manager,
+        repository=repository,
+        ai_runner=ai_runner,
+        bridge=bridge,
+        connections=connections,
+        service_code=settings.service_code,
+    )
+    timeout_handler = EscalationTimeoutHandler(
+        repository=repository,
+        timer=timeout_broker,
+        releaser=releaser,
+        service_code=settings.service_code,
+    )
+    timeout_handler_ref.append(timeout_handler)
+    callbacks = OperatorCallbacks(
+        repository=repository,
+        connections=connections,
+        releaser=releaser,
+        timer=timeout_broker,
+        timeout_minutes=_timeout_minutes,
         service_code=settings.service_code,
     )
     escalation_handler = EscalationHandler(
         repository=repository,
         bridge=bridge,
+        timer=timeout_broker,
+        timeout_minutes=_timeout_minutes,
         service_code=settings.service_code,
     )
     escalation_consumer = EscalationConsumer(
@@ -89,17 +131,24 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         bridge=bridge,
         connections=connections,
         service_code=settings.service_code,
+        releaser=releaser,
     )
 
     # Регистрация в ai-runner обязательна: без конфига сервис не знает агента и текстов.
+    await timeout_broker.start()
     await config_manager.start()
     await bridge.start()
     await escalation_consumer.start()
+    # Таймеры не переживают перезапуск контейнера — восстанавливаем их из БД.
+    await timeout_handler.apply_timeout_config(
+        (config_manager.current_config or WebWidgetConfig()).escalation_timeout_minutes
+    )
     try:
         yield
     finally:
         await escalation_consumer.stop()
         await bridge.stop()
+        await timeout_broker.stop()
         await config_manager.stop()
         await ai_runner.aclose()
         await engine.dispose()

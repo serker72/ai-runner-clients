@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 
+from ai_runner_client.escalation_release import ReleaseReason
 from ai_runner_client.schemas import EscalationEvent
 
 logger = logging.getLogger(__name__)
@@ -45,3 +46,6 @@ class NoOpBridge:
 
     async def close_ticket(self, thread_id: str) -> None:
         """Закрывать нечего."""
+
+    async def close_ticket_by_system(self, thread_id: str, reason: ReleaseReason) -> None:
+        """Закрывать нечего: доставки тикетов нет."""
