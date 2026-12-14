@@ -110,7 +110,7 @@ class OperatorHandlers:
         if session is None:
             logger.debug("operator message in foreign topic ignored", extra={"escalation_id": None})
             return False
-        await self._gateway.send_text(session.chat_id, format_operator_message(text))
+        await self._gateway.send_html(session.chat_id, format_operator_message(text))
         return True
 
     async def on_release(

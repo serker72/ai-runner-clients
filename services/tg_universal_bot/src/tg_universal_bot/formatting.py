@@ -77,3 +77,8 @@ def format_release_card(escalation_id: int | None) -> str:
 def format_operator_message(text: str) -> str:
     """Префикс ответа оператора, пересылаемого пользователю."""
     return f"👩‍💼 <b>Оператор:</b> {escape_html(text)}"
+
+
+def format_user_message(text: str) -> str:
+    """Префикс сообщения пользователя, пересылаемого в группу операторов."""
+    return f"👤 <b>Пользователь:</b> {escape_html(text)}"

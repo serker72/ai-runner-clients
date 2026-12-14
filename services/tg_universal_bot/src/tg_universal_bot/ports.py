@@ -42,6 +42,10 @@ class TelegramGateway(Protocol):
         """Отправляет текст (с разбивкой > 4096 символов) и возвращает ``message_id``."""
         ...
 
+    async def send_html(self, chat_id: int, text: str, *, thread_id: int | None = None) -> int:
+        """Отправляет уже отформатированный HTML (без повторного экранирования)."""
+        ...
+
     async def send_typing(self, chat_id: int) -> None:
         """Показывает пользователю статус «печатает…»."""
         ...

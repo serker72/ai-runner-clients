@@ -55,6 +55,7 @@ class FakeGateway:
 
     def __init__(self) -> None:
         self.messages: list[SentMessage] = []
+        self.html_messages: list[SentMessage] = []
         self.typing: list[int] = []
         self.topics: list[tuple[int, str]] = []
         self.cards: list[SentCard] = []
@@ -67,6 +68,11 @@ class FakeGateway:
 
     async def send_text(self, chat_id: int, text: str, *, thread_id: int | None = None) -> int:
         self.messages.append(SentMessage(chat_id=chat_id, text=text, thread_id=thread_id))
+        self._next_message_id += 1
+        return self._next_message_id
+
+    async def send_html(self, chat_id: int, text: str, *, thread_id: int | None = None) -> int:
+        self.html_messages.append(SentMessage(chat_id=chat_id, text=text, thread_id=thread_id))
         self._next_message_id += 1
         return self._next_message_id
 
@@ -408,11 +414,13 @@ async def test_escalated_message_is_forwarded_to_operator_topic() -> None:
     await fixture.user_handlers.on_message(fixture.context, "Оператор, вы здесь?")
 
     assert fixture.ai_runner.run_calls == []
-    assert len(fixture.gateway.messages) == 1
-    forwarded = fixture.gateway.messages[0]
+    assert len(fixture.gateway.html_messages) == 1
+    forwarded = fixture.gateway.html_messages[0]
     assert forwarded.chat_id == OPERATOR_CHAT_ID
     assert forwarded.thread_id == 555
     assert "Оператор, вы здесь?" in forwarded.text
+    assert "Пользователь:" in forwarded.text
+    assert "Оператор:</b>" not in forwarded.text
 
 
 # --- Эскалации из RabbitMQ ------------------------------------------------
@@ -529,11 +537,12 @@ async def test_operator_message_is_relayed_only_for_own_topic() -> None:
     assert topic_id is not None
 
     assert await fixture.operator_handlers.on_operator_message(topic_id, "Я на связи") is True
-    assert fixture.gateway.messages[-1].chat_id == CHAT_ID
-    assert "Я на связи" in fixture.gateway.messages[-1].text
+    assert fixture.gateway.html_messages[-1].chat_id == CHAT_ID
+    assert "Я на связи" in fixture.gateway.html_messages[-1].text
+    assert "<b>Оператор:</b>" in fixture.gateway.html_messages[-1].text
 
     assert await fixture.operator_handlers.on_operator_message(999_999, "Чужой топик") is False
-    assert len(fixture.gateway.messages) == 1
+    assert len(fixture.gateway.html_messages) == 1
 
 
 async def test_message_to_operator_topic_uses_forum_thread() -> None:

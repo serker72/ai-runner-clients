@@ -33,6 +33,19 @@ class AiogramGateway:
             message_id = message.message_id
         return message_id
 
+    async def send_html(self, chat_id: int, text: str, *, thread_id: int | None = None) -> int:
+        """Отправляет заранее отформатированный HTML без повторного экранирования."""
+        message_id = 0
+        for part in split_text(text):
+            message = await self._bot.send_message(
+                chat_id=chat_id,
+                text=part,
+                message_thread_id=thread_id,
+                parse_mode=ParseMode.HTML,
+            )
+            message_id = message.message_id
+        return message_id
+
     async def send_typing(self, chat_id: int) -> None:
         await self._bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
 

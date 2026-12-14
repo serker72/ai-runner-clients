@@ -9,7 +9,7 @@ from typing import Any
 import httpx
 
 from tg_universal_bot.bot_config import AgentOption, TelegramBotConfig, agent_slug
-from tg_universal_bot.formatting import format_operator_message
+from tg_universal_bot.formatting import format_user_message
 from tg_universal_bot.ports import AgentRunner, ConfigProvider, TelegramGateway
 from tg_universal_bot.repository import SessionRepository, SessionSnapshot
 
@@ -145,9 +145,9 @@ class UserHandlers:
             logger.warning("escalated session has no operator topic, message dropped")
             await self._gateway.send_text(chat_id, config.escalation_user_notice)
             return
-        await self._gateway.send_text(
+        await self._gateway.send_html(
             config.operator_chat_id,
-            format_operator_message(text),
+            format_user_message(text),
             thread_id=topic_id,
         )
 
