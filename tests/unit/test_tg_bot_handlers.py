@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime, timedelta
@@ -14,7 +15,12 @@ from ai_runner_client.escalation_timeout import EscalationTimeoutMessage, Timeou
 from ai_runner_client.schemas import EscalationEvent, RunResponse, SessionStatusResponse
 from tg_universal_bot.aiogram_gateway import build_agent_keyboard
 from tg_universal_bot.bot_config import AgentOption, TelegramBotConfig
-from tg_universal_bot.formatting import escape_html, format_system_closed_card, split_text
+from tg_universal_bot.formatting import (
+    escape_html,
+    format_assistant_message,
+    format_system_closed_card,
+    split_text,
+)
 from tg_universal_bot.handlers.operator import OperatorHandlers, release_callback_data
 from tg_universal_bot.handlers.user import UserContext, UserHandlers, build_session_id, cancel_callback_data
 from tg_universal_bot.release import EscalationTimeoutHandler, create_release_use_case
@@ -66,7 +72,7 @@ class FakeGateway:
         self.topics: list[tuple[int, str]] = []
         self.cards: list[SentCard] = []
         self.agent_choices: list[tuple[int, list[AgentOption], str, str | None]] = []
-        self.edited_agent_choices: list[tuple[int, int, list[AgentOption], str | None]] = []
+        self.edited_agent_choices: list[tuple[int, int, list[AgentOption], str | None, str]] = []
         self.cancel_choices: list[tuple[int, str, str]] = []
         self.cleared_keyboards: list[tuple[int, int]] = []
         self.edited: list[tuple[int, int, str]] = []
@@ -108,9 +114,10 @@ class FakeGateway:
         message_id: int,
         agents: Sequence[AgentOption],
         *,
+        text: str,
         active_agent: str | None = None,
     ) -> None:
-        self.edited_agent_choices.append((chat_id, message_id, list(agents), active_agent))
+        self.edited_agent_choices.append((chat_id, message_id, list(agents), active_agent, text))
 
     async def send_cancel_choice(self, chat_id: int, text: str, *, callback_data: str) -> int:
         self.cancel_choices.append((chat_id, text, callback_data))
@@ -569,8 +576,9 @@ async def test_active_message_is_routed_to_ai_runner() -> None:
         }
     ]
     assert fixture.gateway.typing == [CHAT_ID]
-    assert [message.text for message in fixture.gateway.messages] == ["Ответ агента"]
-    assert fixture.gateway.messages[0].thread_id is None
+    # Режим single: ответ уходит без заголовка агента.
+    assert [message.text for message in fixture.gateway.html_messages] == ["Ответ агента"]
+    assert fixture.gateway.html_messages[0].thread_id is None
 
 
 async def test_inactive_config_answers_maintenance_without_ai_call() -> None:
@@ -893,10 +901,9 @@ async def test_expired_escalation_is_released_on_incoming_message() -> None:
     assert session is not None
     assert session.is_escalated is False
     assert [call["prompt"] for call in fixture.ai_runner.run_calls] == ["Ау?"]
-    # В топик операторов ушло сервисное сообщение о закрытии, пользователю — уведомление.
-    assert [message.text for message in fixture.gateway.html_messages] == [
-        "⏱ Обращение закрыто по таймауту неактивности"
-    ]
+    # В топик операторов ушло сервисное сообщение о закрытии, пользователю — уведомление
+    # и ответ агента (HTML).
+    assert "⏱ Обращение закрыто по таймауту неактивности" in [message.text for message in fixture.gateway.html_messages]
     assert fixture.gateway.messages[0].text == (
         "Оператор сейчас не смог подключиться. Виртуальный ассистент снова на связи — "
         "Вы можете продолжить диалог здесь."
@@ -1158,7 +1165,9 @@ async def test_multi_mode_switches_between_escalated_and_free_agent() -> None:
 
     assert fixture.ai_runner.run_calls[-1]["agent_name"] == AGENT_B
     assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_B
-    assert fixture.gateway.html_messages == []
+    # Ответ свободного агента уходит пользователю (с заголовком агента), а не в тикет A.
+    assert [message.text for message in fixture.gateway.html_messages] == [f"<b>{AGENT_B}</b>\n\nОтвет агента"]
+    assert all(message.chat_id != OPERATOR_CHAT_ID for message in fixture.gateway.html_messages)
 
     # Возврат к A: сообщения снова уходят в его открытый тикет.
     assert await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500) is True
@@ -1256,7 +1265,7 @@ async def test_multi_menu_renders_agent_descriptions_with_html_escape() -> None:
     assert text.startswith("Привет, &lt;друг&gt;\n\n")
     assert "• <b>Стоматология &lt;b&gt;</b> — Консультация &amp; запись &lt;script&gt;" in text
     assert "• <b>Оператор</b> — Сложные случаи" in text
-    assert "Текущий агент: Dental Support. Выберите другого:" in text
+    assert "Текущий агент: <b>Dental Support</b>.\nПри необходимости выберите другого агента из списка." in text
 
 
 async def test_multi_menu_without_descriptions_keeps_compact_text() -> None:
@@ -1272,7 +1281,11 @@ async def test_multi_menu_without_descriptions_keeps_compact_text() -> None:
     await fixture.user_handlers.on_start(fixture.context)
 
     _chat_id, _agents, text, active_agent = fixture.gateway.agent_choices[0]
-    assert text == f"{config.welcome_message}\n\nТекущий агент: {AGENT_B}. Выберите другого:"
+    assert text == (
+        f"{config.welcome_message}\n\n"
+        "Текущий агент: <b>Dental Support</b>.\n"
+        "При необходимости выберите другого агента из списка."
+    )
     assert active_agent == AGENT_B
 
 
@@ -1291,8 +1304,30 @@ async def test_multi_menu_updates_active_agent_markup_and_confirms_switch() -> N
     )
 
     assert selected is True
-    assert fixture.gateway.edited_agent_choices == [(CHAT_ID, menu_message_id, config.available_agents, AGENT_A)]
+    chat_id, edited_message_id, edited_agents, active_agent, text = fixture.gateway.edited_agent_choices[0]
+    assert (chat_id, edited_message_id, edited_agents, active_agent) == (
+        CHAT_ID,
+        menu_message_id,
+        config.available_agents,
+        AGENT_A,
+    )
+    # Текст меню обновляется вместе с клавиатурой: строка «Текущий агент» соответствует выбору.
+    assert f"Текущий агент: <b>{AGENT_A}</b>." in text
+    assert "При необходимости выберите другого агента из списка." in text
     assert fixture.gateway.messages[-1].text == "✅ Активный ассистент: Оператор"
+
+
+async def test_repeated_selection_of_current_agent_does_not_edit_menu() -> None:
+    fixture = make_fixture(config=make_multi_config())
+    await open_session(fixture)
+    await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_B)
+
+    # Повторный клик по уже активному агенту: меню не редактируется (иначе
+    # Telegram отвечает «message is not modified»).
+    assert await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_B, message_id=500) is True
+
+    assert fixture.gateway.edited_agent_choices == []
+    assert fixture.ai_runner.run_calls == []
 
 
 def test_agent_keyboard_marks_active_agent_with_checkmark() -> None:
@@ -1306,3 +1341,99 @@ def test_agent_keyboard_marks_active_agent_with_checkmark() -> None:
     buttons = [row[0] for row in keyboard.inline_keyboard]
     assert [button.text for button in buttons] == ["Стоматология", "✅ Оператор"]
     assert [button.callback_data for button in buttons] == [f"agent:{AGENT_B}", f"agent:{AGENT_A}"]
+
+
+# --- Форматирование ответа ассистента ------------------------------------
+
+
+async def test_multi_mode_response_is_prefixed_with_agent_name() -> None:
+    fixture = make_fixture(config=make_multi_config())
+    await open_session(fixture)
+    await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A)
+
+    await fixture.user_handlers.on_message(fixture.context, "Здравствуйте")
+
+    assert fixture.ai_runner.run_calls[-1]["agent_name"] == AGENT_A
+    assert len(fixture.gateway.html_messages) == 1
+    assert fixture.gateway.html_messages[0].text == f"<b>{AGENT_A}</b>\n\nОтвет агента"
+
+
+async def test_multi_mode_response_converts_basic_markdown() -> None:
+    fixture = make_fixture(
+        config=make_multi_config(),
+        response=RunResponse(
+            agent=AGENT_A,
+            output="**Важно** и *срочно*, см. `приём.py`",
+            session_status="active",
+        ),
+    )
+    await open_session(fixture)
+    await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A)
+
+    await fixture.user_handlers.on_message(fixture.context, "Что дальше?")
+
+    assert fixture.gateway.html_messages[0].text == (
+        f"<b>{AGENT_A}</b>\n\n<b>Важно</b> и <i>срочно</i>, см. <code>приём.py</code>"
+    )
+
+
+async def test_multi_mode_response_escapes_html_from_agent() -> None:
+    fixture = make_fixture(
+        config=make_multi_config(),
+        response=RunResponse(
+            agent=AGENT_A,
+            output="<script>alert(1)</script> и 5 < 6",
+            session_status="active",
+        ),
+    )
+    await open_session(fixture)
+    await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A)
+
+    await fixture.user_handlers.on_message(fixture.context, "Проверка экранирования")
+
+    assert fixture.gateway.html_messages[0].text == (
+        f"<b>{AGENT_A}</b>\n\n&lt;script&gt;alert(1)&lt;/script&gt; и 5 &lt; 6"
+    )
+
+
+def test_format_assistant_message_converts_markdown_and_escapes_html() -> None:
+    parts = format_assistant_message(
+        output="**жирный** *курсив* `код`\n```bash\nls | grep **\n```\n<tag> & текст",
+    )
+
+    assert parts == ["<b>жирный</b> <i>курсив</i> <code>код</code>\n<pre>ls | grep **</pre>\n&lt;tag&gt; &amp; текст"]
+
+
+def test_format_assistant_message_without_agent_name_keeps_plain_body() -> None:
+    assert format_assistant_message(output="  Ответ  ") == ["Ответ"]
+    assert format_assistant_message(output="   ") == []
+
+
+def _rendered_length(html_text: str) -> int:
+    """Длина сообщения после разбора HTML-сущностей (tags не считаются Telegram)."""
+    return len(re.sub(r"<[^>]+>", "", html_text))
+
+
+def test_format_assistant_message_adds_header_only_to_first_chunk() -> None:
+    body = "первый чанк " * 20
+
+    parts = format_assistant_message(output=body, agent_name="Dental Support", limit=120)
+
+    assert len(parts) > 1
+    assert parts[0].startswith("<b>Dental Support</b>\n\n")
+    assert all(not part.startswith("<b>") for part in parts[1:])
+    # Длина учтена: заголовок не приводит к превышению лимита сообщения.
+    assert all(_rendered_length(part) <= 120 for part in parts)
+
+
+def test_format_assistant_message_counts_header_length_when_splitting() -> None:
+    body = "абвгд " * 30
+
+    without_header = format_assistant_message(output=body, limit=100)
+    with_header = format_assistant_message(output=body, agent_name="Support Escalator", limit=100)
+
+    # Заголовок не выводит первое сообщение за лимит, а текст в нём короче, чем без заголовка.
+    header_len = len("Support Escalator") + 2
+    assert _rendered_length(with_header[0]) <= 100
+    assert _rendered_length(with_header[0]) - header_len < _rendered_length(without_header[0])
+    assert len(with_header) >= len(without_header)
