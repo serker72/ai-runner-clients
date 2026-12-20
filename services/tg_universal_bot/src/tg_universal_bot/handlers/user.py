@@ -12,7 +12,7 @@ import httpx
 
 from ai_runner_client.escalation_release import ReleaseReason
 from tg_universal_bot.bot_config import AgentOption, TelegramBotConfig, agent_slug
-from tg_universal_bot.formatting import format_agent_menu_text, format_user_message
+from tg_universal_bot.formatting import format_agent_menu_text, format_assistant_message, format_user_message
 from tg_universal_bot.ports import AgentRunner, ConfigProvider, TelegramGateway
 from tg_universal_bot.repository import SessionRepository, SessionSnapshot
 
@@ -111,14 +111,16 @@ class UserHandlers:
         if not self._config_manager.is_active:
             await self._gateway.send_text(ctx.chat_id, config.maintenance_message)
             return False
-        await self._get_or_create(ctx, config)
+        session = await self._get_or_create(ctx, config)
         session_id = build_session_id(self._service_code, ctx.user_id, agent)
         await self._repository.set_active_agent(user_id=ctx.user_id, agent=agent, session_id=session_id)
-        if message_id is not None:
+        # Повторный выбор текущего агента: меню уже актуально, редактировать нечего.
+        if message_id is not None and session.active_agent != agent:
             await self._gateway.edit_agent_choice(
                 ctx.chat_id,
                 message_id,
                 self._available_agents(config),
+                text=self._agent_choice_text(config, agent),
                 active_agent=agent,
             )
         logger.info(
@@ -161,7 +163,11 @@ class UserHandlers:
             return
 
         if response.output:
-            await self._gateway.send_text(ctx.chat_id, response.output)
+            for part in format_assistant_message(
+                output=response.output,
+                agent_name=session.active_agent if config.mode == "multi" else None,
+            ):
+                await self._gateway.send_html(ctx.chat_id, part)
         if response.escalated:
             await self._repository.set_escalated(session.session_id, is_escalated=True)
             logger.info(
@@ -266,16 +272,19 @@ class UserHandlers:
     async def _send_agent_choice(self, ctx: UserContext, selected: str) -> None:
         config = self.config
         agents = self._available_agents(config)
-        text = format_agent_menu_text(
-            welcome_message=config.welcome_message,
-            agents=agents,
-            selected=selected,
-        )
         await self._gateway.send_agent_choice(
             ctx.chat_id,
             agents,
-            text=text,
+            text=self._agent_choice_text(config, selected),
             active_agent=selected,
+        )
+
+    def _agent_choice_text(self, config: TelegramBotConfig, selected: str) -> str:
+        """HTML-текст меню выбора агента (общий для ``/start`` и переключения по кнопке)."""
+        return format_agent_menu_text(
+            welcome_message=config.welcome_message,
+            agents=self._available_agents(config),
+            selected=selected,
         )
 
     @staticmethod

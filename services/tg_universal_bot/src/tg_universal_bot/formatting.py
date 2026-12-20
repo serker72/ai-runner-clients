@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from html import escape
 
@@ -133,5 +134,70 @@ def format_agent_menu_text(*, welcome_message: str, agents: Sequence[AgentOption
             description = escape_html(agent.description.strip())
             lines.append(f"• <b>{escape_html(agent.title)}</b> — {description}")
         lines.append("")
-    lines.append(f"Текущий агент: {escape_html(selected)}. Выберите другого:")
+    lines.append(f"Текущий агент: <b>{escape_html(selected)}</b>.")
+    lines.append("При необходимости выберите другого агента из списка.")
     return "\n".join(lines)
+
+
+#: Базовый Markdown из ответа агента -> теги, поддерживаемые Telegram (``parse_mode=HTML``).
+_FENCED_CODE_RE = re.compile(r"```[ \t]*(?P<info>[^\n]*?)\n(?P<code>[\s\S]*?)```")
+_FENCED_INLINE_RE = re.compile(r"```(?P<code>[^`\n]+)```")
+_INLINE_CODE_RE = re.compile(r"`(?P<code>[^`\n]+)`")
+_BOLD_RE = re.compile(r"\*\*(?P<text>[\s\S]+?)\*\*")
+_ITALIC_RE = re.compile(r"\*(?P<text>[^*\n]+)\*")
+#: Заглушки для участков, уже сконвертированных в HTML (внутрь них Markdown не применяем).
+_PLACEHOLDER_RE = re.compile("\x00(?P<index>\\d+)\x00")
+
+
+def markdown_to_telegram_html(text: str) -> str:
+    """Конвертирует базовый Markdown в теги Telegram HTML.
+
+    Ожидаем уже экранированный текст (``escape_html``): экранирование не
+    затрагивает символы Markdown, но исключает попадание HTML из базы знаний
+    в чат. Поддерживаются ``**жирный**``, ``*курсив*``, `` `код` `` и
+    fenced-блоки ```` ```...``` ````.
+    """
+    fragments: list[str] = []
+
+    def _stash(fragment: str) -> str:
+        fragments.append(fragment)
+        return f"\x00{len(fragments) - 1}\x00"
+
+    def _fenced(match: re.Match[str]) -> str:
+        return _stash(f"<pre>{match.group('code').strip(chr(10))}</pre>")
+
+    result = _FENCED_CODE_RE.sub(_fenced, text)
+    result = _FENCED_INLINE_RE.sub(_fenced, result)
+    result = _INLINE_CODE_RE.sub(lambda m: _stash(f"<code>{m.group('code')}</code>"), result)
+    result = _BOLD_RE.sub(lambda m: f"<b>{m.group('text')}</b>", result)
+    result = _ITALIC_RE.sub(lambda m: f"<i>{m.group('text')}</i>", result)
+    return _PLACEHOLDER_RE.sub(lambda m: fragments[int(m.group("index"))], result)
+
+
+def format_assistant_message(
+    *,
+    output: str,
+    agent_name: str | None = None,
+    limit: int = MAX_MESSAGE_LENGTH,
+) -> list[str]:
+    """Готовит HTML-сообщения ответа ассистента (по одному на сообщение Telegram).
+
+    ``agent_name is None`` — режим ``single``: заголовок не добавляется.
+    Иначе имя агента выносится в заголовок ``<b>{agent_name}</b>`` первого
+    сообщения. Лимит Telegram считается по тексту *после* разбора сущностей,
+    поэтому длина заголовка вычитается из бюджета первого чанка по «чистым»
+    символам (без HTML-тегов).
+    """
+    body = output.strip()
+    if not body:
+        return []
+    if agent_name is None:
+        return [markdown_to_telegram_html(escape_html(part)) for part in split_text(body, limit=limit)]
+
+    header = f"<b>{escape_html(agent_name)}</b>\n\n"
+    budget = max(limit - len(agent_name) - 2, 1)
+    parts = split_text(body, limit=budget)
+    return [
+        header + markdown_to_telegram_html(escape_html(parts[0])),
+        *(markdown_to_telegram_html(escape_html(part)) for part in parts[1:]),
+    ]

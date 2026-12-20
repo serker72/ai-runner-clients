@@ -7,6 +7,7 @@ from collections.abc import Sequence
 
 from aiogram import Bot
 from aiogram.enums import ChatAction, ParseMode
+from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
 
 from tg_universal_bot.bot_config import AgentOption
@@ -89,14 +90,26 @@ class AiogramGateway:
         message_id: int,
         agents: Sequence[AgentOption],
         *,
+        text: str,
         active_agent: str | None = None,
     ) -> None:
-        """Обновляет inline-клавиатуру меню выбора агента (отметка активного)."""
-        await self._bot.edit_message_reply_markup(
-            chat_id=chat_id,
-            message_id=message_id,
-            reply_markup=build_agent_keyboard(agents, active_agent),
-        )
+        """Обновляет текст и клавиатуру меню: строка «Текущий агент» соответствует выбору.
+
+        Повторный клик по уже активному агенту даёт идентичное сообщение —
+        Telegram отвечает ``message is not modified``; это не ошибка.
+        """
+        try:
+            await self._bot.edit_message_text(
+                chat_id=chat_id,
+                message_id=message_id,
+                text=text,
+                parse_mode=ParseMode.HTML,
+                reply_markup=build_agent_keyboard(agents, active_agent),
+            )
+        except TelegramBadRequest as error:
+            if "message is not modified" not in str(error):
+                raise
+            logger.debug("agent choice message already up to date", extra={"chat_id": chat_id})
 
     async def send_cancel_choice(self, chat_id: int, text: str, *, callback_data: str) -> int:
         """Сообщение с кнопкой отмены вызова оператора."""

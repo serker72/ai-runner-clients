@@ -68,9 +68,10 @@ class TelegramGateway(Protocol):
         message_id: int,
         agents: Sequence[AgentOption],
         *,
+        text: str,
         active_agent: str | None = None,
     ) -> None:
-        """Обновляет inline-клавиатуру ранее отправленного меню выбора агента."""
+        """Обновляет текст и inline-клавиатуру ранее отправленного меню выбора агента."""
         ...
 
     async def send_cancel_choice(self, chat_id: int, text: str, *, callback_data: str) -> int:
