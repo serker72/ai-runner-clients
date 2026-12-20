@@ -40,4 +40,4 @@ def test_tg_release_statement_returns_pre_update_topic_id() -> None:
     assert "FROM released_session" in sql
     returning = returning_clause(sql)
     assert "released_session.topic_id" in returning
-    assert "user_sessions.topic_id" not in returning
+    assert "user_agent_sessions.topic_id" not in returning

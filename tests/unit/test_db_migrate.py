@@ -212,7 +212,17 @@ def test_resolve_target_for_real_tg_bot_package() -> None:
 
     table = metadata.tables["tg_bot.user_sessions"]
     assert table.primary_key.columns.keys() == ["user_id"]
-    assert {"last_escalation_id", "topic_id", "is_escalated", "session_id"} <= set(table.columns.keys())
+    assert {"chat_id", "service_code", "active_agent"} <= set(table.columns.keys())
+
+    agent_table = metadata.tables["tg_bot.user_agent_sessions"]
+    assert {
+        "user_id",
+        "agent_name",
+        "session_id",
+        "last_escalation_id",
+        "topic_id",
+        "is_escalated",
+    } <= set(agent_table.columns.keys())
 
     revisions = sorted(path for path in versions_dir.glob("*.py") if not path.name.startswith("__"))
     assert revisions, "start migration must be present"

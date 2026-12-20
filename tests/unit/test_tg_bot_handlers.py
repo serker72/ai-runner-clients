@@ -12,6 +12,7 @@ import httpx
 from ai_runner_client.escalation_release import EscalationReleaseOutcome
 from ai_runner_client.escalation_timeout import EscalationTimeoutMessage, TimeoutSessionState
 from ai_runner_client.schemas import EscalationEvent, RunResponse, SessionStatusResponse
+from tg_universal_bot.aiogram_gateway import build_agent_keyboard
 from tg_universal_bot.bot_config import AgentOption, TelegramBotConfig
 from tg_universal_bot.formatting import escape_html, format_system_closed_card, split_text
 from tg_universal_bot.handlers.operator import OperatorHandlers, release_callback_data
@@ -64,7 +65,8 @@ class FakeGateway:
         self.typing: list[int] = []
         self.topics: list[tuple[int, str]] = []
         self.cards: list[SentCard] = []
-        self.agent_choices: list[tuple[int, list[AgentOption], str]] = []
+        self.agent_choices: list[tuple[int, list[AgentOption], str, str | None]] = []
+        self.edited_agent_choices: list[tuple[int, int, list[AgentOption], str | None]] = []
         self.cancel_choices: list[tuple[int, str, str]] = []
         self.cleared_keyboards: list[tuple[int, int]] = []
         self.edited: list[tuple[int, int, str]] = []
@@ -94,10 +96,21 @@ class FakeGateway:
         *,
         text: str,
         thread_id: int | None = None,
+        active_agent: str | None = None,
     ) -> int:
-        self.agent_choices.append((chat_id, list(agents), text))
+        self.agent_choices.append((chat_id, list(agents), text, active_agent))
         self._next_message_id += 1
         return self._next_message_id
+
+    async def edit_agent_choice(
+        self,
+        chat_id: int,
+        message_id: int,
+        agents: Sequence[AgentOption],
+        *,
+        active_agent: str | None = None,
+    ) -> None:
+        self.edited_agent_choices.append((chat_id, message_id, list(agents), active_agent))
 
     async def send_cancel_choice(self, chat_id: int, text: str, *, callback_data: str) -> int:
         self.cancel_choices.append((chat_id, text, callback_data))
@@ -187,11 +200,19 @@ class FakeAgentRunner:
         return SessionStatusResponse(session_id=session_id, status="released")
 
 
+@dataclass
+class _FakeUser:
+    chat_id: int
+    service_code: str
+    active_agent: str
+
+
 class FakeSessionRepository:
-    """In-memory копия ``tg_bot.user_sessions`` с семантикой ``last_escalation_id``."""
+    """In-memory копия ``tg_bot.user_sessions`` + ``tg_bot.user_agent_sessions``."""
 
     def __init__(self) -> None:
-        self._by_user: dict[int, SessionSnapshot] = {}
+        self._users: dict[int, _FakeUser] = {}
+        self._sessions: dict[str, SessionSnapshot] = {}
         self.mark_calls: list[tuple[str, int | None, int]] = []
         self.release_calls: list[str] = []
         self.touch_calls: list[tuple[str, int | None]] = []
@@ -206,38 +227,64 @@ class FakeSessionRepository:
         default_agent: str,
         session_id: str,
     ) -> SessionSnapshot:
-        existing = self._by_user.get(user_id)
+        user = self._users.get(user_id)
+        if user is None:
+            user = _FakeUser(chat_id=chat_id, service_code=service_code, active_agent=default_agent)
+            self._users[user_id] = user
+            active_session_id = session_id
+        else:
+            if user.chat_id != chat_id:
+                user.chat_id = chat_id
+            active_session_id = build_session_id(user.service_code, user_id, user.active_agent)
+        existing = self._sessions.get(active_session_id)
         if existing is not None:
             return existing
         snapshot = SessionSnapshot(
             user_id=user_id,
             chat_id=chat_id,
-            service_code=service_code,
-            active_agent=default_agent,
-            session_id=session_id,
+            service_code=user.service_code,
+            active_agent=user.active_agent,
+            session_id=active_session_id,
             is_escalated=False,
             topic_id=None,
             last_escalation_id=None,
         )
-        self._by_user[user_id] = snapshot
+        self._sessions[active_session_id] = snapshot
         return snapshot
 
     async def get_session_by_session_id(self, session_id: str) -> SessionSnapshot | None:
-        return next((row for row in self._by_user.values() if row.session_id == session_id), None)
+        return self._sessions.get(session_id)
 
     async def get_session_by_user_id(self, user_id: int) -> SessionSnapshot | None:
-        return self._by_user.get(user_id)
+        user = self._users.get(user_id)
+        if user is None:
+            return None
+        return self._sessions.get(build_session_id(user.service_code, user_id, user.active_agent))
 
     async def set_cancel_message_id(self, session_id: str, message_id: int | None) -> None:
         self._update(session_id, cancel_message_id=message_id)
 
     async def get_session_by_topic_id(self, topic_id: int) -> SessionSnapshot | None:
-        return next((row for row in self._by_user.values() if row.topic_id == topic_id), None)
+        return next((row for row in self._sessions.values() if row.topic_id == topic_id), None)
 
     async def set_active_agent(self, *, user_id: int, agent: str, session_id: str) -> SessionSnapshot:
-        row = replace(self._by_user[user_id], active_agent=agent, session_id=session_id)
-        self._by_user[user_id] = row
-        return row
+        user = self._users[user_id]
+        user.active_agent = agent
+        existing = self._sessions.get(session_id)
+        if existing is not None:
+            return existing
+        snapshot = SessionSnapshot(
+            user_id=user_id,
+            chat_id=user.chat_id,
+            service_code=user.service_code,
+            active_agent=agent,
+            session_id=session_id,
+            is_escalated=False,
+            topic_id=None,
+            last_escalation_id=None,
+        )
+        self._sessions[session_id] = snapshot
+        return snapshot
 
     async def set_escalated(self, session_id: str, *, is_escalated: bool) -> None:
         self._update(session_id, is_escalated=is_escalated)
@@ -301,7 +348,7 @@ class FakeSessionRepository:
     async def get_escalated_sessions(self, *, service_code: str | None = None) -> list[SessionSnapshot]:
         return [
             row
-            for row in self._by_user.values()
+            for row in self._sessions.values()
             if row.is_escalated and (service_code is None or row.service_code == service_code)
         ]
 
@@ -325,20 +372,20 @@ class FakeSessionRepository:
         )
 
     def get_session_by_session_id_sync(self, session_id: str) -> SessionSnapshot | None:
-        return next((row for row in self._by_user.values() if row.session_id == session_id), None)
+        return self._sessions.get(session_id)
 
     def force_activity_at(self, session_id: str, value: datetime | None) -> None:
         """Тестовая правка точки отсчёта TTL (в продакшене её меняет только ответ оператора)."""
         self._update(session_id, escalation_activity_at=value)
 
     def _find(self, session_id: str) -> SessionSnapshot:
-        row = next((row for row in self._by_user.values() if row.session_id == session_id), None)
+        row = self._sessions.get(session_id)
         assert row is not None, f"session {session_id!r} is missing"
         return row
 
     def _update(self, session_id: str, **changes: Any) -> None:
         row = self._find(session_id)
-        self._by_user[row.user_id] = replace(row, **changes)
+        self._sessions[session_id] = replace(row, **changes)
 
 
 # --- Обвязка тестов -------------------------------------------------------
@@ -451,10 +498,11 @@ def make_timeout_message(
     *,
     escalation_id: int = 7,
     expected_expires_at: datetime | None = None,
+    session_id: str = SESSION_ID,
 ) -> EscalationTimeoutMessage:
     """Тело «созревшего» таймера из рабочей очереди."""
     return EscalationTimeoutMessage(
-        session_id=SESSION_ID,
+        session_id=session_id,
         service_code=SERVICE_CODE,
         escalation_id=escalation_id,
         expected_expires_at=expected_expires_at or datetime.now(UTC) - timedelta(minutes=1),
@@ -478,12 +526,17 @@ def make_timeout_handler(fixture: BotFixture) -> EscalationTimeoutHandler:
     )
 
 
-def make_event(escalation_id: int = 7) -> EscalationEvent:
+def make_event(
+    escalation_id: int = 7,
+    *,
+    session_id: str = SESSION_ID,
+    agent_name: str = "Dental Support",
+) -> EscalationEvent:
     return EscalationEvent(
         escalation_id=escalation_id,
-        session_id=SESSION_ID,
+        session_id=session_id,
         service_code=SERVICE_CODE,
-        agent_name="Dental Support",
+        agent_name=agent_name,
         urgency="high",
         reason="Нужен живой оператор",
         summary="Пациент хочет изменить запись",
@@ -1060,3 +1113,196 @@ async def test_start_during_escalation_closes_ticket_and_clears_cancel_button() 
         (OPERATOR_CHAT_ID, card.message_id, format_system_closed_card("user_cancel"))
     ]
     assert session.cancel_message_id is None
+
+
+# --- Режим multi: поагентные сессии --------------------------------------
+
+AGENT_A = "Support Escalator"
+AGENT_B = "Dental Support"
+SESSION_A = build_session_id(SERVICE_CODE, USER_ID, AGENT_A)
+SESSION_B = build_session_id(SERVICE_CODE, USER_ID, AGENT_B)
+
+
+def make_multi_config(**overrides: Any) -> TelegramBotConfig:
+    payload: dict[str, Any] = {
+        "mode": "multi",
+        "default_agent": AGENT_B,
+        "available_agents": [
+            AgentOption(agent_name=AGENT_B, title="Стоматология", description="Консультация по лечению"),
+            AgentOption(agent_name=AGENT_A, title="Оператор", description="Сложные случаи"),
+        ],
+    }
+    payload.update(overrides)
+    return make_config(**payload)
+
+
+async def _escalate_both_agents(fixture: BotFixture) -> None:
+    await open_session(fixture)
+    await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500)
+    await fixture.operator_handlers.handle_escalation(make_event(7, session_id=SESSION_A, agent_name=AGENT_A))
+    await fixture.operator_handlers.handle_escalation(make_event(8, session_id=SESSION_B, agent_name=AGENT_B))
+
+
+async def test_multi_mode_switches_between_escalated_and_free_agent() -> None:
+    fixture = make_fixture(config=make_multi_config())
+    await open_session(fixture)
+    assert await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500) is True
+    await fixture.operator_handlers.handle_escalation(make_event(7, session_id=SESSION_A, agent_name=AGENT_A))
+    topic_a = fixture.gateway.cards[0].thread_id
+    assert topic_a is not None
+
+    # Переключение на свободного агента B не блокируется эскалацией A.
+    assert await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_B, message_id=500) is True
+    fixture.gateway.html_messages.clear()
+    await fixture.user_handlers.on_message(fixture.context, "Вопрос стоматологу")
+
+    assert fixture.ai_runner.run_calls[-1]["agent_name"] == AGENT_B
+    assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_B
+    assert fixture.gateway.html_messages == []
+
+    # Возврат к A: сообщения снова уходят в его открытый тикет.
+    assert await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500) is True
+    await fixture.user_handlers.on_message(fixture.context, "Оператор, вы здесь?")
+
+    assert len(fixture.ai_runner.run_calls) == 1
+    forwarded = fixture.gateway.html_messages[-1]
+    assert forwarded.chat_id == OPERATOR_CHAT_ID
+    assert forwarded.thread_id == topic_a
+    assert "Оператор, вы здесь?" in forwarded.text
+
+
+async def test_operator_release_of_one_agent_keeps_other_agent_escalated() -> None:
+    fixture = make_fixture(config=make_multi_config())
+    await _escalate_both_agents(fixture)
+    topic_b = await fixture.repository.get_session_by_session_id(SESSION_B)
+    assert topic_b is not None and topic_b.topic_id is not None
+
+    released = await fixture.operator_handlers.on_release(SESSION_A, message_id=701, callback_query_id="cb-1")
+
+    assert released is True
+    session_a = await fixture.repository.get_session_by_session_id(SESSION_A)
+    session_b = await fixture.repository.get_session_by_session_id(SESSION_B)
+    assert session_a is not None and session_a.is_escalated is False
+    assert session_b is not None
+    assert session_b.is_escalated is True
+    assert session_b.topic_id == topic_b.topic_id
+    assert session_b.last_escalation_id == 8
+
+
+async def test_user_cancel_of_one_agent_keeps_other_agent_escalated() -> None:
+    fixture = make_fixture(config=make_multi_config())
+    await _escalate_both_agents(fixture)
+
+    released = await fixture.user_handlers.on_user_cancel(
+        fixture.context,
+        message_id=555,
+        session_id=SESSION_A,
+    )
+
+    assert released is True
+    session_a = await fixture.repository.get_session_by_session_id(SESSION_A)
+    session_b = await fixture.repository.get_session_by_session_id(SESSION_B)
+    assert session_a is not None and session_a.is_escalated is False
+    assert session_b is not None and session_b.is_escalated is True
+
+
+async def test_start_releases_only_current_active_agent_escalation() -> None:
+    fixture = make_fixture(config=make_multi_config())
+    await _escalate_both_agents(fixture)
+    await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500)
+
+    await fixture.user_handlers.on_start(fixture.context)
+
+    session_a = await fixture.repository.get_session_by_session_id(SESSION_A)
+    session_b = await fixture.repository.get_session_by_session_id(SESSION_B)
+    assert session_a is not None and session_a.is_escalated is False
+    assert session_b is not None and session_b.is_escalated is True
+
+
+async def test_timeout_release_of_one_agent_keeps_other_agent_escalated() -> None:
+    fixture = make_fixture(config=make_multi_config())
+    await _escalate_both_agents(fixture)
+    await fixture.repository.set_escalation_expires_at(SESSION_A, datetime.now(UTC) - timedelta(minutes=1))
+
+    await make_timeout_handler(fixture).on_timeout(make_timeout_message(escalation_id=7, session_id=SESSION_A))
+
+    session_a = await fixture.repository.get_session_by_session_id(SESSION_A)
+    session_b = await fixture.repository.get_session_by_session_id(SESSION_B)
+    assert session_a is not None and session_a.is_escalated is False
+    assert session_b is not None and session_b.is_escalated is True
+
+
+async def test_multi_menu_renders_agent_descriptions_with_html_escape() -> None:
+    config = make_multi_config(
+        welcome_message="Привет, <друг>",
+        available_agents=[
+            AgentOption(
+                agent_name=AGENT_B,
+                title="Стоматология <b>",
+                description="  Консультация & запись <script>  ",
+            ),
+            AgentOption(agent_name=AGENT_A, title="Оператор", description="Сложные случаи"),
+        ],
+    )
+    fixture = make_fixture(config=config)
+    await open_session(fixture)
+
+    await fixture.user_handlers.on_start(fixture.context)
+
+    assert len(fixture.gateway.agent_choices) == 1
+    chat_id, _agents, text, active_agent = fixture.gateway.agent_choices[0]
+    assert chat_id == CHAT_ID
+    assert active_agent == AGENT_B
+    assert text.startswith("Привет, &lt;друг&gt;\n\n")
+    assert "• <b>Стоматология &lt;b&gt;</b> — Консультация &amp; запись &lt;script&gt;" in text
+    assert "• <b>Оператор</b> — Сложные случаи" in text
+    assert "Текущий агент: Dental Support. Выберите другого:" in text
+
+
+async def test_multi_menu_without_descriptions_keeps_compact_text() -> None:
+    config = make_multi_config(
+        available_agents=[
+            AgentOption(agent_name=AGENT_B, title="Стоматология"),
+            AgentOption(agent_name=AGENT_A, title="Оператор"),
+        ],
+    )
+    fixture = make_fixture(config=config)
+    await open_session(fixture)
+
+    await fixture.user_handlers.on_start(fixture.context)
+
+    _chat_id, _agents, text, active_agent = fixture.gateway.agent_choices[0]
+    assert text == f"{config.welcome_message}\n\nТекущий агент: {AGENT_B}. Выберите другого:"
+    assert active_agent == AGENT_B
+
+
+async def test_multi_menu_updates_active_agent_markup_and_confirms_switch() -> None:
+    config = make_multi_config()
+    fixture = make_fixture(config=config)
+    await open_session(fixture)
+    await fixture.user_handlers.on_start(fixture.context)
+    assert fixture.gateway.agent_choices[0][3] == AGENT_B
+
+    menu_message_id = 777
+    selected = await fixture.user_handlers.on_agent_selected(
+        fixture.context,
+        AGENT_A,
+        message_id=menu_message_id,
+    )
+
+    assert selected is True
+    assert fixture.gateway.edited_agent_choices == [(CHAT_ID, menu_message_id, config.available_agents, AGENT_A)]
+    assert fixture.gateway.messages[-1].text == "✅ Активный ассистент: Оператор"
+
+
+def test_agent_keyboard_marks_active_agent_with_checkmark() -> None:
+    agents = [
+        AgentOption(agent_name=AGENT_B, title="Стоматология"),
+        AgentOption(agent_name=AGENT_A, title="Оператор"),
+    ]
+
+    keyboard = build_agent_keyboard(agents, active_agent=AGENT_A)
+
+    buttons = [row[0] for row in keyboard.inline_keyboard]
+    assert [button.text for button in buttons] == ["Стоматология", "✅ Оператор"]
+    assert [button.callback_data for button in buttons] == [f"agent:{AGENT_B}", f"agent:{AGENT_A}"]

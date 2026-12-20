@@ -28,7 +28,9 @@ async def test_user_sessions_roundtrip_in_tg_bot_schema() -> None:
     try:
         async with engine.connect() as connection:
             exists = await connection.scalar(text("SELECT to_regclass('tg_bot.user_sessions')"))
+            agent_sessions_exists = await connection.scalar(text("SELECT to_regclass('tg_bot.user_agent_sessions')"))
         assert exists == "tg_bot.user_sessions"
+        assert agent_sessions_exists == "tg_bot.user_agent_sessions"
 
         repository = TgSessionRepository(session_factory)
         created = await repository.get_or_create_session(
