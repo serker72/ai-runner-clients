@@ -18,7 +18,8 @@ WEB_TEST_ENV_FILE ?= services/web_chat_widget/.env.test
 TEST_COMPOSE := $(COMPOSE) -f $(COMPOSE_FILE) --env-file $(TEST_ENV_FILE)
 
 .PHONY: help sync lint test test-integration test-integration-down \
-	init-db init-db-test migrate-tg migrate-web migrate-up up-tg up-web down
+	init-db init-db-test migrate-tg migrate-web migrate-up \
+	build-tg build-web build-migrate up-tg up-web down
 
 # `make` без аргументов показывает список целей, а не первую цель файла.
 .DEFAULT_GOAL := help
@@ -58,11 +59,20 @@ migrate-web: ## Миграции схемы web_widget в контуре loc (.e
 migrate-up: ## Миграции всех схем в контейнере (профиль migrate)
 	$(COMPOSE) -f $(COMPOSE_FILE) --profile migrate run --rm db_upgrade
 
+build-tg: ## Собрать образы Telegram-бота и мигратора (без запуска)
+	$(COMPOSE) -f $(COMPOSE_FILE) --profile tg build tg-universal-bot db_upgrade
+
+build-web: ## Собрать образы веб-виджета и мигратора (без запуска)
+	$(COMPOSE) -f $(COMPOSE_FILE) --profile web build web-chat-widget db_upgrade
+
+build-migrate: ## Собрать образ мигратора (профиль migrate)
+	$(COMPOSE) -f $(COMPOSE_FILE) --profile migrate build db_upgrade
+
 up-tg: ## Поднять Telegram-бота (профиль tg)
-	$(COMPOSE) -f $(COMPOSE_FILE) --profile tg up -d --build tg-universal-bot
+	$(COMPOSE) -f $(COMPOSE_FILE) --profile tg up -d tg-universal-bot
 
 up-web: ## Поднять веб-виджет (профиль web, 127.0.0.1:${WEB_WIDGET_PORT:-8080})
-	$(COMPOSE) -f $(COMPOSE_FILE) --profile web up -d --build web-chat-widget
+	$(COMPOSE) -f $(COMPOSE_FILE) --profile web up -d web-chat-widget
 
 down: ## Остановить все профили (down --remove-orphans)
 	$(COMPOSE) -f $(COMPOSE_FILE) --profile tg --profile web --profile migrate down --remove-orphans
