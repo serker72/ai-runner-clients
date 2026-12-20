@@ -12,7 +12,7 @@ import httpx
 
 from ai_runner_client.escalation_release import ReleaseReason
 from tg_universal_bot.bot_config import AgentOption, TelegramBotConfig, agent_slug
-from tg_universal_bot.formatting import format_user_message
+from tg_universal_bot.formatting import format_agent_menu_text, format_user_message
 from tg_universal_bot.ports import AgentRunner, ConfigProvider, TelegramGateway
 from tg_universal_bot.repository import SessionRepository, SessionSnapshot
 
@@ -95,23 +95,37 @@ class UserHandlers:
         """``/switch``: смена агента (в режиме ``single`` — повторное приветствие)."""
         await self.on_start(ctx)
 
-    async def on_agent_selected(self, ctx: UserContext, agent: str) -> bool:
-        """Сохраняет выбранного агента и возвращает ``True`` при успехе."""
+    async def on_agent_selected(
+        self,
+        ctx: UserContext,
+        agent: str,
+        *,
+        message_id: int | None = None,
+    ) -> bool:
+        """Сохраняет выбранного агента и возвращает ``True`` при успехе.
+
+        Переключение доступно и во время эскалации другого агента: состояние
+        эскалаций хранится поагентно и не блокирует смену специалиста.
+        """
         config = self.config
         if not self._config_manager.is_active:
             await self._gateway.send_text(ctx.chat_id, config.maintenance_message)
             return False
-        session = await self._get_or_create(ctx, config)
-        if session.is_escalated:
-            await self._gateway.send_text(ctx.chat_id, config.escalation_user_notice)
-            return False
+        await self._get_or_create(ctx, config)
         session_id = build_session_id(self._service_code, ctx.user_id, agent)
         await self._repository.set_active_agent(user_id=ctx.user_id, agent=agent, session_id=session_id)
+        if message_id is not None:
+            await self._gateway.edit_agent_choice(
+                ctx.chat_id,
+                message_id,
+                self._available_agents(config),
+                active_agent=agent,
+            )
         logger.info(
             "active agent switched",
             extra={"session_id": session_id, "agent": agent, "service_code": self._service_code},
         )
-        await self._gateway.send_text(ctx.chat_id, config.welcome_message)
+        await self._gateway.send_text(ctx.chat_id, f"✅ Активный ассистент: {self._agent_title(config, agent)}")
         return True
 
     async def on_message(self, ctx: UserContext, text: str) -> None:
@@ -156,7 +170,13 @@ class UserHandlers:
             )
             await self._send_escalation_notice(ctx.chat_id, session.session_id, config)
 
-    async def on_user_cancel(self, ctx: UserContext, *, message_id: int | None = None) -> bool:
+    async def on_user_cancel(
+        self,
+        ctx: UserContext,
+        *,
+        message_id: int | None = None,
+        session_id: str | None = None,
+    ) -> bool:
         """Отмена ожидания оператора по кнопке «Вернуться к ассистенту»."""
         config = self.config
         if not config.allow_user_cancel_escalation:
@@ -165,14 +185,18 @@ class UserHandlers:
                 extra={"service_code": self._service_code, "user_id": ctx.user_id},
             )
             return False
-        session = await self._get_or_create(ctx, config)
+        if session_id is not None:
+            session = await self._repository.get_session_by_session_id(session_id)
+            if session is None or session.user_id != ctx.user_id:
+                return False
+        else:
+            session = await self._get_or_create(ctx, config)
         if not session.is_escalated:
             return False
         if message_id is not None and session.cancel_message_id != message_id:
             # Клавиатуру снимает notifier при release — ему нужен актуальный message_id.
             await self._repository.set_cancel_message_id(session.session_id, message_id)
-        outcome = await self._release(session.session_id, "user_cancel")
-        return outcome
+        return await self._release(session.session_id, "user_cancel")
 
     async def _send_escalation_notice(self, chat_id: int, session_id: str, config: TelegramBotConfig) -> None:
         """Уведомление о переводе на оператора; при включённой опции — с кнопкой отмены."""
@@ -241,12 +265,29 @@ class UserHandlers:
 
     async def _send_agent_choice(self, ctx: UserContext, selected: str) -> None:
         config = self.config
-        agents = config.available_agents or [AgentOption(agent_name=config.default_agent, title=config.default_agent)]
+        agents = self._available_agents(config)
+        text = format_agent_menu_text(
+            welcome_message=config.welcome_message,
+            agents=agents,
+            selected=selected,
+        )
         await self._gateway.send_agent_choice(
             ctx.chat_id,
             agents,
-            text=f"{config.welcome_message}\n\nТекущий агент: {selected}. Выберите другого:",
+            text=text,
+            active_agent=selected,
         )
+
+    @staticmethod
+    def _available_agents(config: TelegramBotConfig) -> list[AgentOption]:
+        return config.available_agents or [AgentOption(agent_name=config.default_agent, title=config.default_agent)]
+
+    @staticmethod
+    def _agent_title(config: TelegramBotConfig, agent: str) -> str:
+        for option in config.available_agents:
+            if option.agent_name == agent:
+                return option.title
+        return agent
 
     async def _get_or_create(self, ctx: UserContext, config: TelegramBotConfig) -> SessionSnapshot:
         session_id = build_session_id(self._service_code, ctx.user_id, config.default_agent)

@@ -18,6 +18,18 @@ logger = logging.getLogger(__name__)
 CANCEL_BUTTON_TEXT = "↩️ Вернуться к ассистенту"
 
 
+def build_agent_keyboard(
+    agents: Sequence[AgentOption],
+    active_agent: str | None = None,
+) -> InlineKeyboardMarkup:
+    """Inline-клавиатура выбора агента с отметкой ``✅ `` у активного."""
+    rows: list[list[InlineKeyboardButton]] = []
+    for option in agents:
+        title = f"✅ {option.title}" if option.agent_name == active_agent else option.title
+        rows.append([InlineKeyboardButton(text=title, callback_data=f"agent:{option.agent_name}")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
 class AiogramGateway:
     """Тонкая обёртка над ``aiogram.Bot``: без бизнес-логики и без БД."""
 
@@ -59,21 +71,32 @@ class AiogramGateway:
         *,
         text: str,
         thread_id: int | None = None,
+        active_agent: str | None = None,
     ) -> int:
-        keyboard = InlineKeyboardMarkup(
-            inline_keyboard=[
-                [InlineKeyboardButton(text=option.title, callback_data=f"agent:{option.agent_name}")]
-                for option in agents
-            ]
-        )
+        keyboard = build_agent_keyboard(agents, active_agent)
         message = await self._bot.send_message(
             chat_id=chat_id,
-            text=escape_html(text),
+            text=text,
             message_thread_id=thread_id,
             parse_mode=ParseMode.HTML,
             reply_markup=keyboard,
         )
         return message.message_id
+
+    async def edit_agent_choice(
+        self,
+        chat_id: int,
+        message_id: int,
+        agents: Sequence[AgentOption],
+        *,
+        active_agent: str | None = None,
+    ) -> None:
+        """Обновляет inline-клавиатуру меню выбора агента (отметка активного)."""
+        await self._bot.edit_message_reply_markup(
+            chat_id=chat_id,
+            message_id=message_id,
+            reply_markup=build_agent_keyboard(agents, active_agent),
+        )
 
     async def send_cancel_choice(self, chat_id: int, text: str, *, callback_data: str) -> int:
         """Сообщение с кнопкой отмены вызова оператора."""

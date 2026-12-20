@@ -57,8 +57,20 @@ class TelegramGateway(Protocol):
         *,
         text: str,
         thread_id: int | None = None,
+        active_agent: str | None = None,
     ) -> int:
-        """Отправляет inline-клавиатуру выбора агента."""
+        """Отправляет inline-клавиатуру выбора агента (``text`` — готовый HTML)."""
+        ...
+
+    async def edit_agent_choice(
+        self,
+        chat_id: int,
+        message_id: int,
+        agents: Sequence[AgentOption],
+        *,
+        active_agent: str | None = None,
+    ) -> None:
+        """Обновляет inline-клавиатуру ранее отправленного меню выбора агента."""
         ...
 
     async def send_cancel_choice(self, chat_id: int, text: str, *, callback_data: str) -> int:

@@ -12,7 +12,8 @@ from sqlalchemy.sql.dml import Update
 
 from ai_runner_client.escalation_release import EscalationReleaseOutcome
 from ai_runner_client.escalation_timeout import TimeoutSessionState
-from tg_universal_bot.models import UserSession
+from tg_universal_bot.bot_config import agent_slug
+from tg_universal_bot.models import UserAgentSession, UserSession
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,20 +80,25 @@ class SessionRepository(Protocol):
     async def get_escalated_sessions(self, *, service_code: str | None = None) -> list[SessionSnapshot]: ...
 
 
-def to_snapshot(row: UserSession) -> SessionSnapshot:
-    """Преобразует ORM-строку в снимок."""
+def build_session_id(service_code: str, user_id: int, agent: str) -> str:
+    """``session_id`` в формате ``tg:<service_code>:<user_id>:<agent_slug>``."""
+    return f"tg:{service_code}:{user_id}:{agent_slug(agent)}"
+
+
+def to_snapshot(user: UserSession, agent_session: UserAgentSession) -> SessionSnapshot:
+    """Преобразует пару ORM-строк (пользователь + агент) в снимок."""
     return SessionSnapshot(
-        user_id=row.user_id,
-        chat_id=row.chat_id,
-        service_code=row.service_code,
-        active_agent=row.active_agent,
-        session_id=row.session_id,
-        is_escalated=row.is_escalated,
-        topic_id=row.topic_id,
-        last_escalation_id=row.last_escalation_id,
-        cancel_message_id=row.cancel_message_id,
-        escalation_activity_at=row.escalation_activity_at,
-        escalation_expires_at=row.escalation_expires_at,
+        user_id=user.user_id,
+        chat_id=user.chat_id,
+        service_code=user.service_code,
+        active_agent=agent_session.agent_name,
+        session_id=agent_session.session_id,
+        is_escalated=agent_session.is_escalated,
+        topic_id=agent_session.topic_id,
+        last_escalation_id=agent_session.last_escalation_id,
+        cancel_message_id=agent_session.cancel_message_id,
+        escalation_activity_at=agent_session.escalation_activity_at,
+        escalation_expires_at=agent_session.escalation_expires_at,
     )
 
 
@@ -114,16 +120,16 @@ def build_release_statement(session_id: str) -> Update:
     """
     snapshot = (
         select(
-            UserSession.session_id.label("session_id"),
-            UserSession.topic_id.label("topic_id"),
-            UserSession.last_escalation_id.label("last_escalation_id"),
+            UserAgentSession.session_id.label("session_id"),
+            UserAgentSession.topic_id.label("topic_id"),
+            UserAgentSession.last_escalation_id.label("last_escalation_id"),
         )
-        .where(UserSession.session_id == session_id, UserSession.is_escalated.is_(True))
+        .where(UserAgentSession.session_id == session_id, UserAgentSession.is_escalated.is_(True))
         .cte("released_session")
     )
     return (
-        update(UserSession)
-        .where(UserSession.session_id == snapshot.c.session_id, UserSession.is_escalated.is_(True))
+        update(UserAgentSession)
+        .where(UserAgentSession.session_id == snapshot.c.session_id, UserAgentSession.is_escalated.is_(True))
         .values(
             is_escalated=False,
             topic_id=None,
@@ -151,46 +157,75 @@ class TgSessionRepository:
         session_id: str,
     ) -> SessionSnapshot:
         async with self._sessions() as session:
-            row = await session.get(UserSession, user_id)
-            if row is None:
-                row = UserSession(
+            user = await session.get(UserSession, user_id)
+            if user is None:
+                user = UserSession(
                     user_id=user_id,
                     chat_id=chat_id,
                     service_code=service_code,
                     active_agent=default_agent,
-                    session_id=session_id,
+                )
+                session.add(user)
+                await session.flush()
+                active_agent = default_agent
+                active_session_id = session_id
+            else:
+                if user.chat_id != chat_id:
+                    user.chat_id = chat_id
+                active_agent = user.active_agent
+                active_session_id = build_session_id(user.service_code, user.user_id, active_agent)
+
+            agent_session = await self._select_agent_by_user_and_agent(session, user_id, active_agent)
+            if agent_session is None:
+                agent_session = UserAgentSession(
+                    user_id=user_id,
+                    agent_name=active_agent,
+                    session_id=active_session_id,
                     is_escalated=False,
                 )
-                session.add(row)
-            elif row.chat_id != chat_id:
-                row.chat_id = chat_id
+                session.add(agent_session)
+                await session.flush()
             await session.commit()
-            return to_snapshot(row)
+            return to_snapshot(user, agent_session)
 
     async def get_session_by_session_id(self, session_id: str) -> SessionSnapshot | None:
         async with self._sessions() as session:
-            row = await self._select_one(session, UserSession.session_id == session_id)
-            return to_snapshot(row) if row is not None else None
+            agent_session = await self._select_agent(session, UserAgentSession.session_id == session_id)
+            return await self._load_snapshot(session, agent_session)
 
     async def get_session_by_topic_id(self, topic_id: int) -> SessionSnapshot | None:
         async with self._sessions() as session:
-            row = await self._select_one(session, UserSession.topic_id == topic_id)
-            return to_snapshot(row) if row is not None else None
+            agent_session = await self._select_agent(session, UserAgentSession.topic_id == topic_id)
+            return await self._load_snapshot(session, agent_session)
 
     async def get_session_by_user_id(self, user_id: int) -> SessionSnapshot | None:
         async with self._sessions() as session:
-            row = await session.get(UserSession, user_id)
-            return to_snapshot(row) if row is not None else None
+            user = await session.get(UserSession, user_id)
+            if user is None:
+                return None
+            agent_session = await self._select_agent_by_user_and_agent(session, user_id, user.active_agent)
+            if agent_session is None:
+                return None
+            return to_snapshot(user, agent_session)
 
     async def set_active_agent(self, *, user_id: int, agent: str, session_id: str) -> SessionSnapshot:
         async with self._sessions() as session:
-            row = await session.get(UserSession, user_id)
-            if row is None:
+            user = await session.get(UserSession, user_id)
+            if user is None:
                 raise LookupError(f"session for user {user_id} is not initialized")
-            row.active_agent = agent
-            row.session_id = session_id
+            user.active_agent = agent
+            agent_session = await self._select_agent_by_user_and_agent(session, user_id, agent)
+            if agent_session is None:
+                agent_session = UserAgentSession(
+                    user_id=user_id,
+                    agent_name=agent,
+                    session_id=session_id,
+                    is_escalated=False,
+                )
+                session.add(agent_session)
+                await session.flush()
             await session.commit()
-            return to_snapshot(row)
+            return to_snapshot(user, agent_session)
 
     async def set_escalated(self, session_id: str, *, is_escalated: bool) -> None:
         async with self._sessions() as session:
@@ -243,10 +278,10 @@ class TgSessionRepository:
         expires_at = escalation_deadline(now, timeout_minutes)
         async with self._sessions() as session:
             result = await session.execute(
-                update(UserSession)
-                .where(UserSession.session_id == session_id, UserSession.is_escalated.is_(True))
+                update(UserAgentSession)
+                .where(UserAgentSession.session_id == session_id, UserAgentSession.is_escalated.is_(True))
                 .values(escalation_activity_at=now, escalation_expires_at=expires_at)
-                .returning(UserSession.session_id)
+                .returning(UserAgentSession.session_id)
                 .execution_options(synchronize_session=False)
             )
             updated = result.first()
@@ -263,7 +298,7 @@ class TgSessionRepository:
     async def get_timeout_state(self, session_id: str) -> TimeoutSessionState | None:
         """Минимальный срез сессии для решения по таймеру автовозврата."""
         async with self._sessions() as session:
-            row = await self._select_one(session, UserSession.session_id == session_id)
+            row = await self._select_agent(session, UserAgentSession.session_id == session_id)
             if row is None:
                 return None
             return TimeoutSessionState(
@@ -275,11 +310,19 @@ class TgSessionRepository:
     async def get_escalated_sessions(self, *, service_code: str | None = None) -> list[SessionSnapshot]:
         """Все активные эскалированные сессии (для пересчёта таймеров после hot-reload)."""
         async with self._sessions() as session:
-            stmt = select(UserSession).where(UserSession.is_escalated.is_(True))
+            stmt = select(UserAgentSession).where(UserAgentSession.is_escalated.is_(True))
             if service_code is not None:
-                stmt = stmt.where(UserSession.service_code == service_code)
+                stmt = stmt.join(
+                    UserSession,
+                    UserAgentSession.user_id == UserSession.user_id,
+                ).where(UserSession.service_code == service_code)
             result = await session.execute(stmt)
-            return [to_snapshot(row) for row in result.scalars().all()]
+            snapshots: list[SessionSnapshot] = []
+            for agent_session in result.scalars().all():
+                snapshot = await self._load_snapshot(session, agent_session)
+                if snapshot is not None:
+                    snapshots.append(snapshot)
+            return snapshots
 
     async def release_if_escalated(self, session_id: str) -> EscalationReleaseOutcome | None:
         """Атомарно возвращает сессию в AI-режим, если она всё ещё эскалирована.
@@ -304,12 +347,38 @@ class TgSessionRepository:
         )
 
     @staticmethod
-    async def _select_one(session: AsyncSession, condition: ColumnElement[bool]) -> UserSession | None:
-        result = await session.execute(select(UserSession).where(condition))
+    async def _select_agent(session: AsyncSession, condition: ColumnElement[bool]) -> UserAgentSession | None:
+        result = await session.execute(select(UserAgentSession).where(condition))
         return result.scalar_one_or_none()
 
-    async def _require(self, session: AsyncSession, session_id: str) -> UserSession:
-        row = await self._select_one(session, UserSession.session_id == session_id)
+    @staticmethod
+    async def _select_agent_by_user_and_agent(
+        session: AsyncSession,
+        user_id: int,
+        agent_name: str,
+    ) -> UserAgentSession | None:
+        result = await session.execute(
+            select(UserAgentSession).where(
+                UserAgentSession.user_id == user_id,
+                UserAgentSession.agent_name == agent_name,
+            )
+        )
+        return result.scalar_one_or_none()
+
+    @staticmethod
+    async def _load_snapshot(
+        session: AsyncSession,
+        agent_session: UserAgentSession | None,
+    ) -> SessionSnapshot | None:
+        if agent_session is None:
+            return None
+        user = await session.get(UserSession, agent_session.user_id)
+        if user is None:
+            return None
+        return to_snapshot(user, agent_session)
+
+    async def _require(self, session: AsyncSession, session_id: str) -> UserAgentSession:
+        row = await self._select_agent(session, UserAgentSession.session_id == session_id)
         if row is None:
             raise LookupError(f"session {session_id!r} is not found")
         return row

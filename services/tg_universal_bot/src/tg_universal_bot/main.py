@@ -89,7 +89,7 @@ def build_router(
             username=callback.from_user.username,
             full_name=callback.from_user.full_name,
         )
-        await user_handlers.on_agent_selected(ctx, agent)
+        await user_handlers.on_agent_selected(ctx, agent, message_id=callback.message.message_id)
         await callback.answer()
 
     @router.callback_query(F.data.startswith(RELEASE_CALLBACK_PREFIX))
@@ -109,13 +109,18 @@ def build_router(
         if callback.data is None or callback.from_user is None or callback.message is None:
             await callback.answer()
             return
+        session_id = callback.data[len(CANCEL_CALLBACK_PREFIX) :]
         ctx = UserContext(
             user_id=callback.from_user.id,
             chat_id=callback.message.chat.id,
             username=callback.from_user.username,
             full_name=callback.from_user.full_name,
         )
-        released = await user_handlers.on_user_cancel(ctx, message_id=callback.message.message_id)
+        released = await user_handlers.on_user_cancel(
+            ctx,
+            message_id=callback.message.message_id,
+            session_id=session_id,
+        )
         await callback.answer("Диалог возвращён ассистенту" if released else "Ожидание оператора уже завершено")
 
     @router.message(F.text)

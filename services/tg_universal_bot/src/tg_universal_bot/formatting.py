@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from html import escape
 
 from ai_runner_client.schemas import EscalationEvent
+from tg_universal_bot.bot_config import AgentOption
 
 MAX_MESSAGE_LENGTH = 4096
 
@@ -116,3 +118,20 @@ def format_operator_message(text: str) -> str:
 def format_user_message(text: str) -> str:
     """Префикс сообщения пользователя, пересылаемого в группу операторов."""
     return f"👤 <b>Пользователь:</b> {escape_html(text)}"
+
+
+def format_agent_menu_text(*, welcome_message: str, agents: Sequence[AgentOption], selected: str) -> str:
+    """HTML-текст меню выбора агента в режиме ``multi``.
+
+    Если хотя бы у одного агента заполнено описание, добавляет список
+    ``• <b>title</b> — description`` (все части экранируются под HTML).
+    """
+    lines: list[str] = [escape_html(welcome_message), ""]
+    described = [agent for agent in agents if agent.description and agent.description.strip()]
+    if described:
+        for agent in described:
+            description = escape_html(agent.description.strip())
+            lines.append(f"• <b>{escape_html(agent.title)}</b> — {description}")
+        lines.append("")
+    lines.append(f"Текущий агент: {escape_html(selected)}. Выберите другого:")
+    return "\n".join(lines)
