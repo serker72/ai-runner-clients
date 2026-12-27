@@ -30,7 +30,8 @@ SERVICE_CODE = "tg_test_bot"
 OPERATOR_CHAT_ID = -1001234567890
 USER_ID = 42
 CHAT_ID = 42
-SESSION_ID = build_session_id(SERVICE_CODE, USER_ID, "Dental Support")
+DEFAULT_AGENT_ID = 303
+SESSION_ID = build_session_id(SERVICE_CODE, USER_ID, "Dental Support", DEFAULT_AGENT_ID)
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 
 
@@ -183,7 +184,7 @@ class FakeAgentRunner:
 
     async def run_agent(
         self,
-        agent_name: str,
+        agent_id: int,
         prompt: str,
         session_id: str,
         client_context: dict[str, Any] | None = None,
@@ -192,7 +193,7 @@ class FakeAgentRunner:
             raise self.raise_on_run
         self.run_calls.append(
             {
-                "agent_name": agent_name,
+                "agent_id": agent_id,
                 "prompt": prompt,
                 "session_id": session_id,
                 "client_context": client_context,
@@ -538,9 +539,11 @@ class FakeTimer:
 
 
 def make_config(**overrides: Any) -> TelegramBotConfig:
+    # Contract-фаза: вызов агента идёт по agent_id, поэтому он задан по умолчанию.
     payload: dict[str, Any] = {
         "mode": "single",
         "default_agent": "Dental Support",
+        "default_agent_id": DEFAULT_AGENT_ID,
         "operator_chat_id": OPERATOR_CHAT_ID,
     }
     payload.update(overrides)
@@ -673,7 +676,7 @@ async def test_active_message_is_routed_to_ai_runner() -> None:
 
     assert fixture.ai_runner.run_calls == [
         {
-            "agent_name": "Dental Support",
+            "agent_id": DEFAULT_AGENT_ID,
             "prompt": "Здравствуйте",
             "session_id": SESSION_ID,
             "client_context": {
@@ -1237,14 +1240,36 @@ async def test_start_during_escalation_closes_ticket_and_clears_cancel_button() 
 
 AGENT_A = "Support Escalator"
 AGENT_B = "Dental Support"
-SESSION_A = build_session_id(SERVICE_CODE, USER_ID, AGENT_A)
-SESSION_B = build_session_id(SERVICE_CODE, USER_ID, AGENT_B)
+AGENT_ID_A = 101
+AGENT_ID_B = 202
+RENAMED_AGENT_A = "Support 2.0"
+SESSION_A = build_session_id(SERVICE_CODE, USER_ID, AGENT_A, AGENT_ID_A)
+SESSION_B = build_session_id(SERVICE_CODE, USER_ID, AGENT_B, AGENT_ID_B)
+SESSION_A_BY_SLUG = build_session_id(SERVICE_CODE, USER_ID, AGENT_A)
+SESSION_B_BY_SLUG = build_session_id(SERVICE_CODE, USER_ID, AGENT_B)
 
 
-def make_multi_config(**overrides: Any) -> TelegramBotConfig:
+def make_multi_config_with_ids(**overrides: Any) -> TelegramBotConfig:
+    """Конфиг ``multi``, где каждый агент имеет устойчивый ``agent_id``."""
     payload: dict[str, Any] = {
         "mode": "multi",
         "default_agent": AGENT_B,
+        "default_agent_id": AGENT_ID_B,
+        "available_agents": [
+            AgentOption(agent_name=AGENT_B, agent_id=AGENT_ID_B, title="Стоматология", description="Консультация"),
+            AgentOption(agent_name=AGENT_A, agent_id=AGENT_ID_A, title="Оператор", description="Сложные случаи"),
+        ],
+    }
+    payload.update(overrides)
+    return make_config(**payload)
+
+
+def make_legacy_multi_config(**overrides: Any) -> TelegramBotConfig:
+    """Конфиг ``multi`` без ``agent_id``: только привязка по имени (легаси)."""
+    payload: dict[str, Any] = {
+        "mode": "multi",
+        "default_agent": AGENT_B,
+        "default_agent_id": None,
         "available_agents": [
             AgentOption(agent_name=AGENT_B, title="Стоматология", description="Консультация по лечению"),
             AgentOption(agent_name=AGENT_A, title="Оператор", description="Сложные случаи"),
@@ -1262,7 +1287,7 @@ async def _escalate_both_agents(fixture: BotFixture) -> None:
 
 
 async def test_multi_mode_switches_between_escalated_and_free_agent() -> None:
-    fixture = make_fixture(config=make_multi_config())
+    fixture = make_fixture(config=make_multi_config_with_ids())
     await open_session(fixture)
     assert await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500) is True
     await fixture.operator_handlers.handle_escalation(make_event(7, session_id=SESSION_A, agent_name=AGENT_A))
@@ -1274,7 +1299,7 @@ async def test_multi_mode_switches_between_escalated_and_free_agent() -> None:
     fixture.gateway.html_messages.clear()
     await fixture.user_handlers.on_message(fixture.context, "Вопрос стоматологу")
 
-    assert fixture.ai_runner.run_calls[-1]["agent_name"] == AGENT_B
+    assert fixture.ai_runner.run_calls[-1]["agent_id"] == AGENT_ID_B
     assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_B
     # Ответ свободного агента уходит пользователю (с заголовком агента), а не в тикет A.
     assert [message.text for message in fixture.gateway.html_messages] == [f"<b>{AGENT_B}</b>\n\nОтвет агента"]
@@ -1292,7 +1317,7 @@ async def test_multi_mode_switches_between_escalated_and_free_agent() -> None:
 
 
 async def test_operator_release_of_one_agent_keeps_other_agent_escalated() -> None:
-    fixture = make_fixture(config=make_multi_config())
+    fixture = make_fixture(config=make_multi_config_with_ids())
     await _escalate_both_agents(fixture)
     topic_b = await fixture.repository.get_session_by_session_id(SESSION_B)
     assert topic_b is not None and topic_b.topic_id is not None
@@ -1310,7 +1335,7 @@ async def test_operator_release_of_one_agent_keeps_other_agent_escalated() -> No
 
 
 async def test_user_cancel_of_one_agent_keeps_other_agent_escalated() -> None:
-    fixture = make_fixture(config=make_multi_config())
+    fixture = make_fixture(config=make_multi_config_with_ids())
     await _escalate_both_agents(fixture)
 
     released = await fixture.user_handlers.on_user_cancel(
@@ -1327,7 +1352,7 @@ async def test_user_cancel_of_one_agent_keeps_other_agent_escalated() -> None:
 
 
 async def test_start_releases_only_current_active_agent_escalation() -> None:
-    fixture = make_fixture(config=make_multi_config())
+    fixture = make_fixture(config=make_multi_config_with_ids())
     await _escalate_both_agents(fixture)
     await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500)
 
@@ -1340,7 +1365,7 @@ async def test_start_releases_only_current_active_agent_escalation() -> None:
 
 
 async def test_timeout_release_of_one_agent_keeps_other_agent_escalated() -> None:
-    fixture = make_fixture(config=make_multi_config())
+    fixture = make_fixture(config=make_multi_config_with_ids())
     await _escalate_both_agents(fixture)
     await fixture.repository.set_escalation_expires_at(SESSION_A, datetime.now(UTC) - timedelta(minutes=1))
 
@@ -1353,7 +1378,7 @@ async def test_timeout_release_of_one_agent_keeps_other_agent_escalated() -> Non
 
 
 async def test_multi_menu_renders_agent_descriptions_with_html_escape() -> None:
-    config = make_multi_config(
+    config = make_multi_config_with_ids(
         welcome_message="Привет, <друг>",
         available_agents=[
             AgentOption(
@@ -1380,7 +1405,7 @@ async def test_multi_menu_renders_agent_descriptions_with_html_escape() -> None:
 
 
 async def test_multi_menu_without_descriptions_keeps_compact_text() -> None:
-    config = make_multi_config(
+    config = make_multi_config_with_ids(
         available_agents=[
             AgentOption(agent_name=AGENT_B, title="Стоматология"),
             AgentOption(agent_name=AGENT_A, title="Оператор"),
@@ -1401,7 +1426,7 @@ async def test_multi_menu_without_descriptions_keeps_compact_text() -> None:
 
 
 async def test_multi_menu_updates_active_agent_markup_and_confirms_switch() -> None:
-    config = make_multi_config()
+    config = make_multi_config_with_ids()
     fixture = make_fixture(config=config)
     await open_session(fixture)
     await fixture.user_handlers.on_start(fixture.context)
@@ -1429,7 +1454,7 @@ async def test_multi_menu_updates_active_agent_markup_and_confirms_switch() -> N
 
 
 async def test_repeated_selection_of_current_agent_does_not_edit_menu() -> None:
-    fixture = make_fixture(config=make_multi_config())
+    fixture = make_fixture(config=make_multi_config_with_ids())
     await open_session(fixture)
     await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_B)
 
@@ -1458,20 +1483,20 @@ def test_agent_keyboard_marks_active_agent_with_checkmark() -> None:
 
 
 async def test_multi_mode_response_is_prefixed_with_agent_name() -> None:
-    fixture = make_fixture(config=make_multi_config())
+    fixture = make_fixture(config=make_multi_config_with_ids())
     await open_session(fixture)
     await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A)
 
     await fixture.user_handlers.on_message(fixture.context, "Здравствуйте")
 
-    assert fixture.ai_runner.run_calls[-1]["agent_name"] == AGENT_A
+    assert fixture.ai_runner.run_calls[-1]["agent_id"] == AGENT_ID_A
     assert len(fixture.gateway.html_messages) == 1
     assert fixture.gateway.html_messages[0].text == f"<b>{AGENT_A}</b>\n\nОтвет агента"
 
 
 async def test_multi_mode_response_converts_basic_markdown() -> None:
     fixture = make_fixture(
-        config=make_multi_config(),
+        config=make_multi_config_with_ids(),
         response=RunResponse(
             agent=AGENT_A,
             output="**Важно** и *срочно*, см. `приём.py`",
@@ -1490,7 +1515,7 @@ async def test_multi_mode_response_converts_basic_markdown() -> None:
 
 async def test_multi_mode_response_escapes_html_from_agent() -> None:
     fixture = make_fixture(
-        config=make_multi_config(),
+        config=make_multi_config_with_ids(),
         response=RunResponse(
             agent=AGENT_A,
             output="<script>alert(1)</script> и 5 < 6",
@@ -1550,28 +1575,7 @@ def test_format_assistant_message_counts_header_length_when_splitting() -> None:
     assert len(with_header) >= len(without_header)
 
 
-# --- Привязка к agent_id (Expand-фаза) ------------------------------------
-
-AGENT_ID_A = 101
-AGENT_ID_B = 202
-SESSION_A_BY_ID = build_session_id(SERVICE_CODE, USER_ID, AGENT_A, AGENT_ID_A)
-SESSION_B_BY_ID = build_session_id(SERVICE_CODE, USER_ID, AGENT_B, AGENT_ID_B)
-RENAMED_AGENT_A = "Support 2.0"
-
-
-def make_multi_config_with_ids(**overrides: Any) -> TelegramBotConfig:
-    """Конфиг ``multi``, где каждый агент имеет устойчивый ``agent_id``."""
-    payload: dict[str, Any] = {
-        "mode": "multi",
-        "default_agent": AGENT_B,
-        "default_agent_id": AGENT_ID_B,
-        "available_agents": [
-            AgentOption(agent_name=AGENT_B, agent_id=AGENT_ID_B, title="Стоматология"),
-            AgentOption(agent_name=AGENT_A, agent_id=AGENT_ID_A, title="Оператор"),
-        ],
-    }
-    payload.update(overrides)
-    return make_config(**payload)
+# --- Привязка к agent_id (Contract-фаза) ----------------------------------
 
 
 async def test_selected_agent_is_bound_by_agent_id() -> None:
@@ -1580,61 +1584,65 @@ async def test_selected_agent_is_bound_by_agent_id() -> None:
     assert await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500) is True
     await fixture.user_handlers.on_message(fixture.context, "Здравствуйте")
 
-    session = await fixture.repository.get_session_by_session_id(SESSION_A_BY_ID)
+    session = await fixture.repository.get_session_by_session_id(SESSION_A)
     assert session is not None
     assert session.agent_id == AGENT_ID_A
     assert session.active_agent_id == AGENT_ID_A
-    assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_A_BY_ID
-    assert fixture.ai_runner.run_calls[-1]["client_context"]["agent_id"] == AGENT_ID_A
-
-
-async def test_legacy_config_keeps_slug_session_id_without_agent_id() -> None:
-    fixture = make_fixture(config=make_multi_config())
-
-    await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500)
-    await fixture.user_handlers.on_message(fixture.context, "Здравствуйте")
-
-    session = await fixture.repository.get_session_by_session_id(SESSION_A)
-    assert session is not None
-    assert session.agent_id is None
-    assert session.active_agent_id is None
     assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_A
     assert "agent_id" not in (fixture.ai_runner.run_calls[-1]["client_context"] or {})
 
 
+async def test_legacy_config_without_agent_id_does_not_call_ai_runner() -> None:
+    """Fallback по имени убран: без ``agent_id`` вызова нет, пользователь получает ошибку."""
+    fixture = make_fixture(config=make_legacy_multi_config(error_fallback_message="Агент не настроен"))
+
+    await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500)
+    await fixture.user_handlers.on_message(fixture.context, "Здравствуйте")
+
+    session = await fixture.repository.get_session_by_session_id(SESSION_A_BY_SLUG)
+    assert session is not None
+    assert session.agent_id is None
+    assert session.active_agent_id is None
+    assert fixture.ai_runner.run_calls == []
+    assert fixture.gateway.messages[-1].text == "Агент не настроен"
+
+
 async def test_default_agent_session_id_migrates_when_agent_id_appears() -> None:
     """Ленивое заполнение: сессия, созданная по старому конфигу, переводится на ``agent_id``."""
-    fixture = make_fixture(config=make_config())
+    fixture = make_fixture(config=make_config(default_agent_id=None))
     await open_session(fixture)
     await fixture.user_handlers.on_message(fixture.context, "Здравствуйте")
+
+    assert fixture.ai_runner.run_calls == []
 
     fixture.config_manager.current_config = make_config(default_agent_id=AGENT_ID_B)
     await fixture.user_handlers.on_message(fixture.context, "Здравствуйте ещё раз")
 
-    session = await fixture.repository.get_session_by_session_id(SESSION_B_BY_ID)
+    session = await fixture.repository.get_session_by_session_id(SESSION_B)
     assert session is not None
     assert session.agent_id == AGENT_ID_B
     assert session.active_agent_id == AGENT_ID_B
-    assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_B_BY_ID
-    assert fixture.ai_runner.run_calls[-1]["client_context"]["agent_id"] == AGENT_ID_B
+    assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_B
+    assert fixture.ai_runner.run_calls[-1]["agent_id"] == AGENT_ID_B
+    assert "agent_id" not in (fixture.ai_runner.run_calls[-1]["client_context"] or {})
 
 
 async def test_switched_agent_session_id_backfilled_lazily_on_message() -> None:
     """``ensure_agent_id`` вызывается для агента, выбранного до появления ``agent_id``."""
-    fixture = make_fixture(config=make_multi_config())
+    fixture = make_fixture(config=make_legacy_multi_config())
     await open_session(fixture)
     await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500)
-    assert (await fixture.repository.get_session_by_session_id(SESSION_A)).agent_id is None
+    assert (await fixture.repository.get_session_by_session_id(SESSION_A_BY_SLUG)).agent_id is None
 
     fixture.config_manager.current_config = make_multi_config_with_ids()
     await fixture.user_handlers.on_message(fixture.context, "Здравствуйте ещё раз")
 
-    assert (SESSION_A, AGENT_ID_A) in fixture.repository.ensure_calls
-    session = await fixture.repository.get_session_by_session_id(SESSION_A_BY_ID)
+    assert (SESSION_A_BY_SLUG, AGENT_ID_A) in fixture.repository.ensure_calls
+    session = await fixture.repository.get_session_by_session_id(SESSION_A)
     assert session is not None
     assert session.agent_id == AGENT_ID_A
     assert session.active_agent_id == AGENT_ID_A
-    assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_A_BY_ID
+    assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_A
 
 
 async def test_agent_rename_keeps_agent_id_binding_and_session_id() -> None:
@@ -1651,10 +1659,10 @@ async def test_agent_rename_keeps_agent_id_binding_and_session_id() -> None:
     )
     await fixture.user_handlers.on_message(fixture.context, "Вы здесь?")
 
-    assert fixture.ai_runner.run_calls[-1]["agent_name"] == RENAMED_AGENT_A
-    assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_A_BY_ID
-    assert fixture.ai_runner.run_calls[-1]["client_context"]["agent_id"] == AGENT_ID_A
-    session = await fixture.repository.get_session_by_session_id(SESSION_A_BY_ID)
+    assert fixture.ai_runner.run_calls[-1]["agent_id"] == AGENT_ID_A
+    assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_A
+    assert "agent_id" not in (fixture.ai_runner.run_calls[-1]["client_context"] or {})
+    session = await fixture.repository.get_session_by_session_id(SESSION_A)
     assert session is not None
     assert session.active_agent == RENAMED_AGENT_A
     assert session.agent_id == AGENT_ID_A
@@ -1666,9 +1674,9 @@ async def test_escalation_survives_agent_rename() -> None:
     await open_session(fixture)
     await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500)
     await fixture.operator_handlers.handle_escalation(
-        make_event(7, session_id=SESSION_A_BY_ID, agent_name=AGENT_A),
+        make_event(7, session_id=SESSION_A, agent_name=AGENT_A),
     )
-    escalated = await fixture.repository.get_session_by_session_id(SESSION_A_BY_ID)
+    escalated = await fixture.repository.get_session_by_session_id(SESSION_A)
     assert escalated is not None and escalated.topic_id is not None
 
     fixture.config_manager.current_config = make_multi_config_with_ids(
@@ -1679,7 +1687,7 @@ async def test_escalation_survives_agent_rename() -> None:
     )
     await fixture.user_handlers.on_message(fixture.context, "Оператор, вы здесь?")
 
-    session = await fixture.repository.get_session_by_session_id(SESSION_A_BY_ID)
+    session = await fixture.repository.get_session_by_session_id(SESSION_A)
     assert session is not None
     assert session.is_escalated is True
     assert session.topic_id == escalated.topic_id

@@ -110,8 +110,9 @@ def build_session_id(
 ) -> str:
     """``session_id`` в формате ``tg:<service_code>:<user_id>:<agent_id>``.
 
-    Пока ``agent_id`` неизвестен (старый конфиг), сохраняется прежний формат
-    с ``agent_slug`` — обратная совместимость с уже созданными сессиями ядра.
+    ``agent_slug`` в суффиксе — только для ещё не заполненных ``agent_id``
+    записей, созданных до Contract-фазы: такие ``session_id`` приводятся к
+    виду ``:{agent_id}`` при ленивом backfill.
     """
     suffix = str(agent_id) if agent_id is not None else agent_slug(agent)
     return f"tg:{service_code}:{user_id}:{suffix}"

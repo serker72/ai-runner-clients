@@ -160,12 +160,24 @@ class UserHandlers:
                 return
 
         await self._gateway.send_typing(ctx.chat_id)
+        if session.agent_id is None:
+            # Contract-фаза: привязка только по agent_id, fallback по имени убран.
+            logger.error(
+                "agent_id is not configured for active agent",
+                extra={
+                    "session_id": session.session_id,
+                    "agent": session.active_agent,
+                    "service_code": self._service_code,
+                },
+            )
+            await self._gateway.send_text(ctx.chat_id, config.error_fallback_message)
+            return
         try:
             response = await self._ai_runner.run_agent(
-                session.active_agent,
+                session.agent_id,
                 text,
                 session.session_id,
-                self._client_context(ctx, agent_id=session.agent_id),
+                self._client_context(ctx),
             )
         except httpx.HTTPError:
             logger.exception(
@@ -347,8 +359,8 @@ class UserHandlers:
         )
         return refreshed or session
 
-    def _client_context(self, ctx: UserContext, *, agent_id: int | None = None) -> dict[str, Any]:
-        context: dict[str, Any] = {
+    def _client_context(self, ctx: UserContext) -> dict[str, Any]:
+        return {
             "channel": "telegram",
             "service_code": self._service_code,
             "chat_id": ctx.chat_id,
@@ -356,6 +368,3 @@ class UserHandlers:
             "username": ctx.username,
             "full_name": ctx.full_name,
         }
-        if agent_id is not None:
-            context["agent_id"] = agent_id
-        return context

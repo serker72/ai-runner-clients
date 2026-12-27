@@ -100,8 +100,8 @@ def agent_slug(agent_name: str) -> str:
 def resolve_agent_id(config: TelegramBotConfig, agent_name: str) -> int | None:
     """Идентификатор агента из конфига: ``available_agents`` -> ``default_agent_id`` -> ``None``.
 
-    ``None`` означает, что конфиг ещё старый (только ``agent_name``): вызывающий
-    код обязан откатиться на привязку по имени.
+    ``None`` означает, что ``agent_id`` в конфиге не задан: вызов ``ai-runner``
+    выполняться не должен (fallback по имени агента убран в Contract-фазе).
     """
     for option in config.available_agents:
         if option.agent_name != agent_name:
