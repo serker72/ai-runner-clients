@@ -45,6 +45,7 @@ from web_chat_widget.escalation_handler import EscalationHandler
 from web_chat_widget.release import EscalationTimeoutHandler, create_release_use_case
 from web_chat_widget.repository import MessageSnapshot, SessionSnapshot, escalation_deadline
 from web_chat_widget.routes import (
+    WIDGET_SCRIPT,
     OperatorCallbacks,
     WidgetServices,
     _handle_user_message,
@@ -59,6 +60,7 @@ OPERATOR_CHAT_ID = -1001234567890
 BOT_TOKEN = "7000000001:AAHfake-token-for-unit-tests-000"
 ALLOWED_ORIGIN = "https://shop.example"
 NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
+AGENT_ID = 101
 
 
 # --- Фейки инфраструктуры -------------------------------------------------
@@ -290,7 +292,7 @@ class FakeAgentRunner:
 
     async def run_agent(
         self,
-        agent_name: str,
+        agent_id: int,
         prompt: str,
         session_id: str,
         client_context: dict[str, Any] | None = None,
@@ -299,7 +301,7 @@ class FakeAgentRunner:
             raise self.raise_on_run
         self.run_calls.append(
             {
-                "agent_name": agent_name,
+                "agent_id": agent_id,
                 "prompt": prompt,
                 "session_id": session_id,
                 "client_context": client_context,
@@ -437,7 +439,8 @@ class FakeCallbackQuery:
 
 
 def make_config(**overrides: Any) -> WebWidgetConfig:
-    payload: dict[str, Any] = {"allowed_origins": [ALLOWED_ORIGIN]}
+    # Contract-фаза: вызов агента идёт по agent_id, поэтому он задан по умолчанию.
+    payload: dict[str, Any] = {"allowed_origins": [ALLOWED_ORIGIN], "default_agent_id": AGENT_ID}
     payload.update(overrides)
     return WebWidgetConfig(**payload)
 
@@ -476,6 +479,7 @@ def make_services(
     ai_runner = ai_runner or FakeAgentRunner()
     bridge = bridge or FakeOperatorBridge()
     connections = connections or ConnectionManager()
+    config = config or make_config()
     return WidgetServices(
         config=FakeConfigManager(config, is_active=is_active, config_version=config_version),
         repository=repository,  # type: ignore[arg-type]
@@ -802,7 +806,37 @@ def test_widget_script_is_served_with_cache_and_cors_headers() -> None:
     assert response.headers["cache-control"] == "no-store"
     assert response.headers["access-control-allow-origin"] == ALLOWED_ORIGIN
     assert "attachShadow" in response.text
-    assert "ai_runner_widget_session_id" in response.text
+
+
+def test_widget_script_reuses_stored_session_id_before_generating_new_one() -> None:
+    """Ключ неймспейснут по ``service_code``, а UUID генерируется только при пустом хранилище."""
+    script = WIDGET_SCRIPT.read_text(encoding="utf-8")
+
+    # Ключ зависит от service_code и мигрирует со старого общего ключа.
+    assert 'var STORAGE_PREFIX = "ai_runner_widget_session:";' in script
+    assert 'var LEGACY_STORAGE_KEY = "ai_runner_widget_session_id";' in script
+    assert 'STORAGE_PREFIX + (serviceCode || "default")' in script
+    assert "storageRead(LEGACY_STORAGE_KEY)" in script
+    assert "storageWrite(storageKey, stored)" in script
+
+    # Кэш вкладки: повторное открытие/переподключение не генерирует новый UUID.
+    assert "if (sessionCache) {\n      return sessionCache;" in script
+    assert "if (!stored) {\n      stored = newSessionId();" in script
+    # Чтение хранилища предшествует генерации.
+    assert script.index("sessionCache") < script.index("function newSessionId()")
+
+    # Явный сброс сессии доступен из самого виджета.
+    assert 'class="reset"' in script
+    assert 'resetButton.addEventListener("click", resetSession)' in script
+
+
+def test_widget_config_exposes_service_code_for_storage_key() -> None:
+    """``service_code`` нужен фронтенду для неймспейсинга ключа localStorage."""
+    services = make_services(config=make_config())
+    with TestClient(make_app(services)) as client:
+        payload = client.get("/widget/config", headers={"origin": ALLOWED_ORIGIN}).json()
+
+    assert payload["service_code"] == SERVICE_CODE
 
 
 def test_widget_script_rejects_disallowed_origin() -> None:
@@ -857,7 +891,7 @@ async def test_websocket_active_dialog_calls_agent_and_stores_messages() -> None
     repository.add_session()
     ai_runner = FakeAgentRunner(RunResponse(agent="Dental Support", output="Ваш заказ в пути", session_status="active"))
     services = make_services(
-        config=make_config(default_agent="Dental Support"),
+        config=make_config(default_agent="Dental Support", default_agent_id=AGENT_ID),
         repository=repository,
         ai_runner=ai_runner,
     )
@@ -872,7 +906,7 @@ async def test_websocket_active_dialog_calls_agent_and_stores_messages() -> None
 
     assert ai_runner.run_calls == [
         {
-            "agent_name": "Dental Support",
+            "agent_id": AGENT_ID,
             "prompt": "Где мой заказ?",
             "session_id": SESSION_ID,
             "client_context": {
@@ -2019,9 +2053,7 @@ async def test_use_case_release_user_cancel_edits_card_and_removes_release_butto
     assert "msg:28" not in bridge._active_single_chat_tickets
 
 
-# --- Привязка к agent_id (Expand-фаза) ------------------------------------
-
-AGENT_ID = 101
+# --- Привязка к agent_id (Contract-фаза) ----------------------------------
 
 
 def test_widget_config_agent_id_is_optional() -> None:
@@ -2050,8 +2082,9 @@ async def test_agent_id_is_passed_to_run_agent_and_saved_in_session() -> None:
 
     await chat(socket, session_id=SESSION_ID)
 
-    assert ai_runner.run_calls[0]["agent_name"] == "Dental Support"
-    assert ai_runner.run_calls[0]["client_context"]["agent_id"] == AGENT_ID
+    # Привязка строго по agent_id: имя агента не передаётся, agent_id не в client_context.
+    assert ai_runner.run_calls[0]["agent_id"] == AGENT_ID
+    assert "agent_id" not in (ai_runner.run_calls[0]["client_context"] or {})
     session = await repository.get_session(SESSION_ID)
     assert session is not None
     assert session.agent_id == AGENT_ID
@@ -2073,18 +2106,58 @@ async def test_agent_id_is_backfilled_for_session_created_before_expand_phase() 
     session = await repository.get_session(SESSION_ID)
     assert session is not None
     assert session.agent_id == AGENT_ID
-    assert ai_runner.run_calls[0]["client_context"]["agent_id"] == AGENT_ID
+    assert ai_runner.run_calls[0]["agent_id"] == AGENT_ID
 
 
-async def test_legacy_config_does_not_send_agent_id_to_ai_runner() -> None:
+async def test_missing_agent_id_does_not_call_ai_runner_and_notifies_user() -> None:
+    """Fallback по имени убран: без ``agent_id`` вызова нет, пользователь получает notice."""
     repository = FakeChatRepository()
     repository.add_session(agent_id=None)
     ai_runner = FakeAgentRunner()
+    services = make_services(
+        config=make_config(default_agent_id=None, error_fallback_message="Агент не настроен"),
+        repository=repository,
+        ai_runner=ai_runner,
+    )
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID},
+        incoming=[{"type": "message", "text": "Здравствуйте"}],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert ai_runner.run_calls == []
+    notices = socket.payloads("notice")
+    assert [(notice["content"], notice["level"]) for notice in notices] == [("Агент не настроен", "error")]
+    assert "Ответ ассистента" not in repository.contents()
+
+
+async def test_reconnect_with_same_session_id_reuses_existing_session() -> None:
+    """Повторное открытие виджета: ``session_id`` из браузера переиспользуется, история сохраняется."""
+    repository = FakeChatRepository()
+    ai_runner = FakeAgentRunner()
     services = make_services(repository=repository, ai_runner=ai_runner)
+    first = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID},
+        incoming=[{"type": "message", "text": "Первое сообщение"}],
+    )
+    second = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID},
+        incoming=[{"type": "message", "text": "Второе сообщение"}],
+    )
 
-    await _handle_user_message(services, SESSION_ID, "Здравствуйте")
+    await chat(first, session_id=SESSION_ID)
+    await chat(second, session_id=SESSION_ID)
 
-    session = await repository.get_session(SESSION_ID)
-    assert session is not None
-    assert session.agent_id is None
-    assert "agent_id" not in (ai_runner.run_calls[0]["client_context"] or {})
+    # Новый session_id не создавался: сессия одна, история общая для обоих подключений.
+    assert list(repository.sessions) == [SESSION_ID]
+    assert repository.roles() == ["user", "assistant", "user", "assistant"]
+    assert [call["session_id"] for call in ai_runner.run_calls] == [SESSION_ID, SESSION_ID]
+    # Сессия подхвачена из query-параметра клиента, а не сгенерирована сервером.
+    assert second.payloads("history")[0]["session_id"] == SESSION_ID

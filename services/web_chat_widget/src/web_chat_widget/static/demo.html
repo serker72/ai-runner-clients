@@ -94,7 +94,19 @@
 
     <script>
       document.getElementById("reset-session").addEventListener("click", function () {
-        window.localStorage.removeItem("ai_runner_widget_session_id");
+        /* Ключ неймспейснут по service_code, поэтому удаляем все его варианты. */
+        var prefix = "ai_runner_widget_session";
+        var legacy = "ai_runner_widget_session_id";
+        var keys = [];
+        for (var i = 0; i < window.localStorage.length; i += 1) {
+          var key = window.localStorage.key(i);
+          if (key === legacy || key.indexOf(prefix) === 0) {
+            keys.push(key);
+          }
+        }
+        keys.forEach(function (key) {
+          window.localStorage.removeItem(key);
+        });
         window.location.reload();
       });
     </script>

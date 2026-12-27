@@ -13,14 +13,21 @@
   var script = document.currentScript;
   var baseUrl = (script && script.src ? new URL(script.src) : new URL(window.location.href)).origin;
   var wsUrl = baseUrl.replace(/^http/, "ws") + "/ws/chat";
-  var STORAGE_KEY = "ai_runner_widget_session_id";
+  /* Ключ сессии неймспейснут по service_code: несколько виджетов на одном сайте
+   * не затирают сессии друг друга. LEGACY_* — перенос со старого общего ключа. */
+  var STORAGE_PREFIX = "ai_runner_widget_session:";
+  var LEGACY_STORAGE_KEY = "ai_runner_widget_session_id";
+  var DEFAULT_STORAGE_KEY = STORAGE_PREFIX + "default";
 
   var config = null;
+  var storageKey = DEFAULT_STORAGE_KEY;
+  var sessionCache = null;
   var socket = null;
   var reconnectTimer = null;
   var reconnectDelay = 1000;
   var opened = false;
   var unloading = false;
+  var resetting = false;
   var welcomeShown = false;
 
   var host = document.createElement("div");
@@ -47,7 +54,9 @@
     "  display: flex; align-items: center; justify-content: space-between; gap: 8px;",
     "  padding: 14px 16px; background: var(--accent, #2563eb); color: #fff; font-size: 15px; font-weight: 600;",
     "}",
+    ".header .actions { display: flex; align-items: center; gap: 4px; }",
     ".header button { background: transparent; border: none; color: inherit; font-size: 22px; cursor: pointer; }",
+    ".header button.reset { font-size: 18px; }",
     ".messages { flex: 1; overflow-y: auto; padding: 14px; background: #f6f7f9; display: flex; flex-direction: column; gap: 8px; }",
     ".bubble { max-width: 84%; padding: 9px 12px; border-radius: 14px; font-size: 14px; line-height: 1.4; white-space: pre-wrap; word-wrap: break-word; }",
     ".bubble.user { align-self: flex-end; background: var(--accent, #2563eb); color: #fff; border-bottom-right-radius: 4px; }",
@@ -82,7 +91,9 @@
     '<button class="launcher" type="button" aria-label="Открыть чат">💬</button>',
     '<section class="panel" hidden>',
     '  <div class="header"><span class="title">Онлайн-консультант</span>',
-    '    <button class="close" type="button" aria-label="Закрыть чат">×</button></div>',
+    '    <span class="actions">',
+    '      <button class="reset" type="button" aria-label="Начать новый диалог" title="Начать новый диалог">↺</button>',
+    '      <button class="close" type="button" aria-label="Закрыть чат">×</button></span></div>',
     '  <div class="messages" role="log" aria-live="polite"></div>',
     '  <div class="esc-bar" hidden>',
     '    <span class="esc-text">Подключаю оператора…</span>',
@@ -108,26 +119,98 @@
   var input = form.querySelector("textarea");
   var submitButton = form.querySelector("button");
   var closeButton = shadow.querySelector(".close");
+  var resetButton = shadow.querySelector(".reset");
 
-  function sessionId() {
-    var stored = null;
+  function storageRead(key) {
     try {
-      stored = window.localStorage.getItem(STORAGE_KEY);
+      return window.localStorage.getItem(key);
     } catch (error) {
-      stored = null;
+      return null;
     }
-    if (stored) {
-      return stored;
-    }
-    var generated = "web:" + (window.crypto && window.crypto.randomUUID
-      ? window.crypto.randomUUID()
-      : String(Date.now()) + "-" + Math.random().toString(16).slice(2));
+  }
+
+  function storageWrite(key, value) {
     try {
-      window.localStorage.setItem(STORAGE_KEY, generated);
+      window.localStorage.setItem(key, value);
     } catch (error) {
       /* приватный режим: живём с сессией в памяти вкладки */
     }
-    return generated;
+  }
+
+  function storageRemove(key) {
+    try {
+      window.localStorage.removeItem(key);
+    } catch (error) {
+      /* игнорируем: сессия остаётся в памяти вкладки */
+    }
+  }
+
+  function newSessionId() {
+    return "web:" + (window.crypto && window.crypto.randomUUID
+      ? window.crypto.randomUUID()
+      : String(Date.now()) + "-" + Math.random().toString(16).slice(2));
+  }
+
+  /**
+   * Возвращает session_id вкладки, создавая новый только когда его действительно нет.
+   *
+   * Порядок: кэш вкладки -> хранилище по ключу service_code -> LEGACY-ключ
+   * (однократный перенос) -> новый UUID. Новый UUID не генерируется ни при
+   * переподключении, ни при ошибке сети: иначе история диалога терялась бы.
+   */
+  function sessionId() {
+    if (sessionCache) {
+      return sessionCache;
+    }
+    var stored = storageRead(storageKey);
+    if (!stored && storageKey !== LEGACY_STORAGE_KEY) {
+      stored = storageRead(LEGACY_STORAGE_KEY);
+      if (stored) {
+        storageWrite(storageKey, stored);
+        storageRemove(LEGACY_STORAGE_KEY);
+      }
+    }
+    if (!stored) {
+      stored = newSessionId();
+      storageWrite(storageKey, stored);
+    }
+    sessionCache = stored;
+    return sessionCache;
+  }
+
+  /** Явный сброс сессии («Начать новый диалог»): новый UUID и переподключение. */
+  function resetSession() {
+    storageRemove(storageKey);
+    if (storageKey !== LEGACY_STORAGE_KEY) {
+      storageRemove(LEGACY_STORAGE_KEY);
+    }
+    sessionCache = null;
+    sessionId();
+    messagesEl.replaceChildren();
+    welcomeShown = false;
+    setEscalated(false);
+    if (config) {
+      showWelcome();
+    }
+    setStatus("");
+    if (socket) {
+      /* Закрытый по нашей инициативе сокет не должен рвать новое соединение. */
+      resetting = true;
+      var stale = socket;
+      socket = null;
+      stale.close();
+    }
+    connect();
+  }
+
+  /** Ключ хранилища по service_code из конфига (до загрузки конфига — общий). */
+  function applyStorageKey(serviceCode) {
+    var next = STORAGE_PREFIX + (serviceCode || "default");
+    if (next === storageKey) {
+      return;
+    }
+    storageKey = next;
+    sessionCache = null;
   }
 
   function setStatus(text) {
@@ -214,6 +297,7 @@
 
   function applyConfig(data) {
     config = data;
+    applyStorageKey(data.service_code);
     titleEl.textContent = data.widget_title || "Онлайн-консультант";
     shadow.host.style.setProperty("--accent", data.accent_color || "#2563eb");
     document.title = document.title || data.widget_title || "";
@@ -272,6 +356,10 @@
       }
     });
     socket.addEventListener("close", function () {
+      if (resetting) {
+        resetting = false;
+        return;
+      }
       socket = null;
       if (unloading) {
         return;
@@ -331,6 +419,7 @@
 
   launcher.addEventListener("click", openPanel);
   closeButton.addEventListener("click", closePanel);
+  resetButton.addEventListener("click", resetSession);
 
   cancelEscalationButton.addEventListener("click", function () {
     if (!socket || socket.readyState !== WebSocket.OPEN) {

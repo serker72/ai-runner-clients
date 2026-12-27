@@ -166,6 +166,7 @@ async def widget_config(request: Request) -> Response:
         return JSONResponse({"detail": "origin is not allowed"}, status_code=403)
 
     payload: dict[str, Any] = {
+        "service_code": services.service_code,
         "widget_title": config.widget_title,
         "accent_color": config.accent_color,
         "welcome_message": config.welcome_message,
@@ -416,17 +417,30 @@ async def _run_agent(
 ) -> None:
     """Вызывает агента ``ai-runner`` и отправляет его ответ в сокеты сессии."""
     agent_id = config.default_agent_id
+    if agent_id is None:
+        # Contract-фаза: привязка только по agent_id, fallback по имени убран.
+        logger.error(
+            "default_agent_id is not configured",
+            extra={
+                "session_id": session.session_id,
+                "agent": config.default_agent,
+                "service_code": services.service_code,
+            },
+        )
+        await services.connections.send(
+            session.session_id,
+            notice_payload(config.error_fallback_message, level="error"),
+        )
+        return
     client_context: dict[str, Any] = {
         "channel": "web",
         "service_code": services.service_code,
         "page_url": session.page_url,
         "full_name": session.visitor_name,
     }
-    if agent_id is not None:
-        client_context["agent_id"] = agent_id
     try:
         response = await services.ai_runner.run_agent(
-            config.default_agent,
+            agent_id,
             text,
             session.session_id,
             client_context=client_context,

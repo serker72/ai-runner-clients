@@ -24,7 +24,7 @@ class AgentRunner(Protocol):
 
     async def run_agent(
         self,
-        agent_name: str,
+        agent_id: int,
         prompt: str,
         session_id: str,
         client_context: dict[str, Any] | None = None,
