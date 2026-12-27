@@ -526,7 +526,7 @@ class WebWidgetConfig(BaseModel):
 
 ---
 
-## Шаг 10. Переход с привязки по `agent_name` / slug на устойчивую привязку по `agent_id` (Expand-фаза)
+## Шаг 10. Переход с привязки по `agent_name` / slug на устойчивую привязку по `agent_id` (Expand-фаза) — **Выполнена**
 
 Цель: подготовить схему БД, конфиги и логику обоих клиентских сервисов к привязке к агенту по `agent_id` (`agents.id` в `ai-runner`, тип `int4` / `Integer`), сохранив **полную обратную совместимость** со старыми конфигами (только `agent_name`) и без обязательного backfill в миграции.
 
@@ -551,3 +551,36 @@ class WebWidgetConfig(BaseModel):
 ### 10.4. Тесты и проверка
 1. Unit-тесты: валидация старого и нового конфигов; выбор агента и сохранение `agent_id` / `active_agent_id`; ленивое заполнение при `agent_id IS NULL`; формат `session_id` с `agent_id` и fallback на slug; сценарий переименования агента (связь по `agent_id` и `session_id` не теряется).
 2. Прогнать `pytest`, `ruff`, `mypy`.
+
+---
+
+## Шаг 11. Полный переход на вызов агентов по `agent_id` (Contract-фаза) и фикс сессии виджета
+
+Цель: убрать временную совместимость Шага 10 и вызывать агентов строго по устойчивому
+идентификатору `agent_id` (`POST /api/v1/agents/{agent_id}/run`), а также гарантировать,
+что `session_id` веб-виджета не пересоздаётся при повторном открытии чата.
+
+### 11.1. SDK вызова `ai-runner` (`libs/ai_runner_client`)
+- `AiRunnerClient.run_agent(agent_id: int, prompt: str, session_id: str, client_context: dict[str, Any] | None = None) -> RunResponse` -> `POST /api/v1/agents/{agent_id}/run`.
+- Убрать из сигнатуры и URL `agent_name` и любые fallback-ветки на имя агента.
+- Убрать временную передачу `client_context["agent_id"]`: идентификатор больше не часть тела запроса, он в маршруте.
+- Обновить docstring `RunRequest` (путь контракта) и все места вызова в `tg_universal_bot` и `web_chat_widget` (включая `ports.AgentRunner`).
+
+### 11.2. `tg_universal_bot`: вызов строго по `agent_id`
+- `AgentOption.agent_id` и `TelegramBotConfig.default_agent_id` остаются в конфиге, но `resolve_agent_id(...)` обязан вернуть `int` для любого агента из конфига; если `agent_id` не задан — вызов не выполняется: в `ERROR`-лог и пользователю сообщение об ошибке конфигурации (без fallback по имени).
+- Формат `session_id` только `tg:{SERVICE_CODE}:{tg_user_id}:{agent_id}`; `agent_slug` используется лишь для создания записи до получения `agent_id` (Expand-совместимость записей) и больше не участвует в вызове API.
+- `client_context` больше не содержит `agent_id`; в логах вызова остаются `session_id`, `agent`, `agent_id`.
+
+### 11.3. `web_chat_widget`: вызов по `agent_id` и стабильный `session_id`
+1. **Вызов агента:** `_run_agent` использует `config.default_agent_id`; при `None` — `ERROR`-лог и `notice` пользователю, обращение к `ai-runner` не выполняется.
+2. **Фронтенд (`static/widget.js`):**
+   - ключ `localStorage` неймспейснут по `service_code` (`ai_runner_widget_session:{service_code}`), старое значение `ai_runner_widget_session_id` мигрирует однократно;
+   - новый `session_id` (`web:{uuid}`) генерируется только если хранилище действительно пусто; при недоступном `localStorage` (приватный режим) сессия кэшируется в памяти вкладки, а не перегенерируется на каждое переподключение;
+   - сброс сессии — только по явной команде («Начать новый диалог» / удаление ключа).
+3. **Бэкенд (`routes.py`, `repository.py`):** валидный `session_id` от клиента всегда используется для `get_or_create_session`; перезапуск контейнера и повторное открытие страницы не сбрасывают и не перевыпускают `session_id`.
+
+### 11.4. Тесты и проверка
+1. SDK: запрос уходит строго на `POST /api/v1/agents/{agent_id}/run` (имя агента в пути не используется), `client_context` не содержит `agent_id`.
+2. `tg_universal_bot` и `web_chat_widget`: все вызовы SDK идут с `agent_id`; при отсутствующем `agent_id` в конфиге — понятная ошибка и отсутствие обращения к `ai-runner`.
+3. `web_chat_widget`: повторное открытие виджета в том же браузере переиспользует `session_id` из `localStorage` (новый UUID не генерируется, используется существующая сессия и её история).
+4. Прогнать `make lint` и `make test`.
