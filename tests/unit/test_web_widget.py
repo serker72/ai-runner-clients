@@ -44,7 +44,13 @@ from web_chat_widget.env_settings import WebWidgetEnvSettings
 from web_chat_widget.escalation_handler import EscalationHandler
 from web_chat_widget.release import EscalationTimeoutHandler, create_release_use_case
 from web_chat_widget.repository import MessageSnapshot, SessionSnapshot, escalation_deadline
-from web_chat_widget.routes import OperatorCallbacks, WidgetServices, chat, router
+from web_chat_widget.routes import (
+    OperatorCallbacks,
+    WidgetServices,
+    _handle_user_message,
+    chat,
+    router,
+)
 from web_chat_widget.widget_config import WebWidgetConfig
 
 SERVICE_CODE = "web_test_widget"
@@ -110,6 +116,7 @@ class FakeChatRepository:
         service_code: str,
         visitor_name: str | None = None,
         page_url: str | None = None,
+        agent_id: int | None = None,
     ) -> SessionSnapshot:
         existing = self.sessions.get(session_id)
         if existing is None:
@@ -118,14 +125,27 @@ class FakeChatRepository:
                 service_code=service_code,
                 visitor_name=visitor_name,
                 page_url=page_url,
+                agent_id=agent_id,
             )
         updated = replace(
             existing,
             visitor_name=visitor_name or existing.visitor_name,
             page_url=page_url or existing.page_url,
+            agent_id=existing.agent_id if existing.agent_id is not None else agent_id,
         )
         self.sessions[session_id] = updated
         return updated
+
+    async def ensure_agent_id(self, session_id: str, agent_id: int) -> SessionSnapshot | None:
+        """Ленивое заполнение ``agent_id`` у существующей сессии (``NULL`` -> ``agent_id``)."""
+        existing = self.sessions.get(session_id)
+        if existing is None:
+            return None
+        if existing.agent_id is None:
+            updated = replace(existing, agent_id=agent_id)
+            self.sessions[session_id] = updated
+            return updated
+        return existing
 
     async def get_session(self, session_id: str) -> SessionSnapshot | None:
         return self.sessions.get(session_id)
@@ -1997,3 +2017,74 @@ async def test_use_case_release_user_cancel_edits_card_and_removes_release_butto
     assert edit["reply_markup"].inline_keyboard == []
     assert "Клиент отменил вызов оператора" in edit["text"]
     assert "msg:28" not in bridge._active_single_chat_tickets
+
+
+# --- Привязка к agent_id (Expand-фаза) ------------------------------------
+
+AGENT_ID = 101
+
+
+def test_widget_config_agent_id_is_optional() -> None:
+    """Старый конфиг (без ``agent_id``) и новый валидируются одинаково успешно."""
+    legacy = WebWidgetConfig.model_validate({"default_agent": "Dental Support"})
+    current = WebWidgetConfig.model_validate({"default_agent": "Dental Support", "default_agent_id": AGENT_ID})
+
+    assert legacy.default_agent_id is None
+    assert current.default_agent_id == AGENT_ID
+
+
+async def test_agent_id_is_passed_to_run_agent_and_saved_in_session() -> None:
+    repository = FakeChatRepository()
+    ai_runner = FakeAgentRunner()
+    services = make_services(
+        config=make_config(default_agent_id=AGENT_ID),
+        repository=repository,
+        ai_runner=ai_runner,
+    )
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID, "visitor_name": "Иван Петров"},
+        incoming=[{"type": "message", "text": "Здравствуйте"}],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert ai_runner.run_calls[0]["agent_name"] == "Dental Support"
+    assert ai_runner.run_calls[0]["client_context"]["agent_id"] == AGENT_ID
+    session = await repository.get_session(SESSION_ID)
+    assert session is not None
+    assert session.agent_id == AGENT_ID
+
+
+async def test_agent_id_is_backfilled_for_session_created_before_expand_phase() -> None:
+    """Ленивое заполнение: сессия без ``agent_id`` получает его при обработке сообщения."""
+    repository = FakeChatRepository()
+    repository.add_session(agent_id=None)
+    ai_runner = FakeAgentRunner()
+    services = make_services(
+        config=make_config(default_agent_id=AGENT_ID),
+        repository=repository,
+        ai_runner=ai_runner,
+    )
+
+    await _handle_user_message(services, SESSION_ID, "Здравствуйте ещё раз")
+
+    session = await repository.get_session(SESSION_ID)
+    assert session is not None
+    assert session.agent_id == AGENT_ID
+    assert ai_runner.run_calls[0]["client_context"]["agent_id"] == AGENT_ID
+
+
+async def test_legacy_config_does_not_send_agent_id_to_ai_runner() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(agent_id=None)
+    ai_runner = FakeAgentRunner()
+    services = make_services(repository=repository, ai_runner=ai_runner)
+
+    await _handle_user_message(services, SESSION_ID, "Здравствуйте")
+
+    session = await repository.get_session(SESSION_ID)
+    assert session is not None
+    assert session.agent_id is None
+    assert "agent_id" not in (ai_runner.run_calls[0]["client_context"] or {})

@@ -212,6 +212,7 @@ class _FakeUser:
     chat_id: int
     service_code: str
     active_agent: str
+    active_agent_id: int | None = None
 
 
 class FakeSessionRepository:
@@ -224,6 +225,7 @@ class FakeSessionRepository:
         self.release_calls: list[str] = []
         self.touch_calls: list[tuple[str, int | None]] = []
         self.expires_calls: list[tuple[str, datetime | None]] = []
+        self.ensure_calls: list[tuple[str, int]] = []
 
     async def get_or_create_session(
         self,
@@ -233,19 +235,37 @@ class FakeSessionRepository:
         service_code: str,
         default_agent: str,
         session_id: str,
+        default_agent_id: int | None = None,
     ) -> SessionSnapshot:
         user = self._users.get(user_id)
         if user is None:
-            user = _FakeUser(chat_id=chat_id, service_code=service_code, active_agent=default_agent)
+            user = _FakeUser(
+                chat_id=chat_id,
+                service_code=service_code,
+                active_agent=default_agent,
+                active_agent_id=default_agent_id,
+            )
             self._users[user_id] = user
             active_session_id = session_id
         else:
             if user.chat_id != chat_id:
                 user.chat_id = chat_id
-            active_session_id = build_session_id(user.service_code, user_id, user.active_agent)
-        existing = self._sessions.get(active_session_id)
+            if user.active_agent_id is None and default_agent_id is not None and user.active_agent == default_agent:
+                user.active_agent_id = default_agent_id
+            active_session_id = build_session_id(
+                user.service_code,
+                user_id,
+                user.active_agent,
+                user.active_agent_id,
+            )
+        existing = self._find_user_agent(user_id, user.active_agent, user.active_agent_id)
         if existing is not None:
-            return existing
+            return self._backfill_agent_identity(
+                existing,
+                agent_id=user.active_agent_id,
+                agent_name=user.active_agent,
+                user=user,
+            )
         snapshot = SessionSnapshot(
             user_id=user_id,
             chat_id=chat_id,
@@ -255,6 +275,8 @@ class FakeSessionRepository:
             is_escalated=False,
             topic_id=None,
             last_escalation_id=None,
+            agent_id=user.active_agent_id,
+            active_agent_id=user.active_agent_id,
         )
         self._sessions[active_session_id] = snapshot
         return snapshot
@@ -266,7 +288,7 @@ class FakeSessionRepository:
         user = self._users.get(user_id)
         if user is None:
             return None
-        return self._sessions.get(build_session_id(user.service_code, user_id, user.active_agent))
+        return self._find_user_agent(user_id, user.active_agent, user.active_agent_id)
 
     async def set_cancel_message_id(self, session_id: str, message_id: int | None) -> None:
         self._update(session_id, cancel_message_id=message_id)
@@ -274,12 +296,25 @@ class FakeSessionRepository:
     async def get_session_by_topic_id(self, topic_id: int) -> SessionSnapshot | None:
         return next((row for row in self._sessions.values() if row.topic_id == topic_id), None)
 
-    async def set_active_agent(self, *, user_id: int, agent: str, session_id: str) -> SessionSnapshot:
+    async def set_active_agent(
+        self,
+        *,
+        user_id: int,
+        agent: str,
+        session_id: str,
+        agent_id: int | None = None,
+    ) -> SessionSnapshot:
         user = self._users[user_id]
         user.active_agent = agent
-        existing = self._sessions.get(session_id)
+        user.active_agent_id = agent_id
+        existing = self._find_user_agent(user_id, agent, agent_id)
         if existing is not None:
-            return existing
+            return self._backfill_agent_identity(
+                existing,
+                agent_id=agent_id,
+                agent_name=agent,
+                user=user,
+            )
         snapshot = SessionSnapshot(
             user_id=user_id,
             chat_id=user.chat_id,
@@ -289,9 +324,85 @@ class FakeSessionRepository:
             is_escalated=False,
             topic_id=None,
             last_escalation_id=None,
+            agent_id=agent_id,
+            active_agent_id=agent_id,
         )
         self._sessions[session_id] = snapshot
         return snapshot
+
+    async def ensure_agent_id(
+        self,
+        *,
+        session_id: str,
+        agent_id: int,
+        agent_name: str | None = None,
+    ) -> SessionSnapshot | None:
+        """Ленивое заполнение ``agent_id`` + перевод ``session_id`` на формат с ним."""
+        self.ensure_calls.append((session_id, agent_id))
+        row = self._sessions.get(session_id)
+        if row is None:
+            return None
+        user = self._users.get(row.user_id)
+        if user is None:
+            return None
+        previous_name = row.active_agent
+        row = self._backfill_agent_identity(row, agent_id=agent_id, agent_name=agent_name, user=user)
+        if agent_name is not None and row.active_agent == agent_name and user.active_agent == previous_name:
+            user.active_agent = agent_name
+        if user.active_agent == row.active_agent and user.active_agent_id is None:
+            user.active_agent_id = agent_id
+            row = replace(row, active_agent_id=agent_id)
+            self._sessions[row.session_id] = row
+        return row
+
+    def _find_user_agent(
+        self,
+        user_id: int,
+        agent_name: str,
+        agent_id: int | None = None,
+    ) -> SessionSnapshot | None:
+        """Сначала ищет по ``agent_id``, затем по имени (как ``_select_agent_by_user_identity``)."""
+        if agent_id is not None:
+            row = next(
+                (row for row in self._sessions.values() if row.user_id == user_id and row.agent_id == agent_id),
+                None,
+            )
+            if row is not None:
+                return row
+        return next(
+            (row for row in self._sessions.values() if row.user_id == user_id and row.active_agent == agent_name),
+            None,
+        )
+
+    def _backfill_agent_identity(
+        self,
+        row: SessionSnapshot,
+        *,
+        agent_id: int | None,
+        user: _FakeUser,
+        agent_name: str | None = None,
+    ) -> SessionSnapshot:
+        changes: dict[str, Any] = {}
+        if agent_name is not None and row.active_agent != agent_name:
+            changes["active_agent"] = agent_name
+        if user.active_agent == row.active_agent and row.active_agent_id is None:
+            changes["active_agent_id"] = user.active_agent_id
+        if row.agent_id is None and agent_id is not None:
+            changes["agent_id"] = agent_id
+            target = build_session_id(
+                row.service_code,
+                row.user_id,
+                changes.get("active_agent", row.active_agent),
+                agent_id,
+            )
+            if target != row.session_id and target not in self._sessions:
+                del self._sessions[row.session_id]
+                changes["session_id"] = target
+        if not changes:
+            return row
+        updated = replace(row, **changes)
+        self._sessions[updated.session_id] = updated
+        return updated
 
     async def set_escalated(self, session_id: str, *, is_escalated: bool) -> None:
         self._update(session_id, is_escalated=is_escalated)
@@ -1437,3 +1548,143 @@ def test_format_assistant_message_counts_header_length_when_splitting() -> None:
     assert _rendered_length(with_header[0]) <= 100
     assert _rendered_length(with_header[0]) - header_len < _rendered_length(without_header[0])
     assert len(with_header) >= len(without_header)
+
+
+# --- Привязка к agent_id (Expand-фаза) ------------------------------------
+
+AGENT_ID_A = 101
+AGENT_ID_B = 202
+SESSION_A_BY_ID = build_session_id(SERVICE_CODE, USER_ID, AGENT_A, AGENT_ID_A)
+SESSION_B_BY_ID = build_session_id(SERVICE_CODE, USER_ID, AGENT_B, AGENT_ID_B)
+RENAMED_AGENT_A = "Support 2.0"
+
+
+def make_multi_config_with_ids(**overrides: Any) -> TelegramBotConfig:
+    """Конфиг ``multi``, где каждый агент имеет устойчивый ``agent_id``."""
+    payload: dict[str, Any] = {
+        "mode": "multi",
+        "default_agent": AGENT_B,
+        "default_agent_id": AGENT_ID_B,
+        "available_agents": [
+            AgentOption(agent_name=AGENT_B, agent_id=AGENT_ID_B, title="Стоматология"),
+            AgentOption(agent_name=AGENT_A, agent_id=AGENT_ID_A, title="Оператор"),
+        ],
+    }
+    payload.update(overrides)
+    return make_config(**payload)
+
+
+async def test_selected_agent_is_bound_by_agent_id() -> None:
+    fixture = make_fixture(config=make_multi_config_with_ids())
+
+    assert await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500) is True
+    await fixture.user_handlers.on_message(fixture.context, "Здравствуйте")
+
+    session = await fixture.repository.get_session_by_session_id(SESSION_A_BY_ID)
+    assert session is not None
+    assert session.agent_id == AGENT_ID_A
+    assert session.active_agent_id == AGENT_ID_A
+    assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_A_BY_ID
+    assert fixture.ai_runner.run_calls[-1]["client_context"]["agent_id"] == AGENT_ID_A
+
+
+async def test_legacy_config_keeps_slug_session_id_without_agent_id() -> None:
+    fixture = make_fixture(config=make_multi_config())
+
+    await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500)
+    await fixture.user_handlers.on_message(fixture.context, "Здравствуйте")
+
+    session = await fixture.repository.get_session_by_session_id(SESSION_A)
+    assert session is not None
+    assert session.agent_id is None
+    assert session.active_agent_id is None
+    assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_A
+    assert "agent_id" not in (fixture.ai_runner.run_calls[-1]["client_context"] or {})
+
+
+async def test_default_agent_session_id_migrates_when_agent_id_appears() -> None:
+    """Ленивое заполнение: сессия, созданная по старому конфигу, переводится на ``agent_id``."""
+    fixture = make_fixture(config=make_config())
+    await open_session(fixture)
+    await fixture.user_handlers.on_message(fixture.context, "Здравствуйте")
+
+    fixture.config_manager.current_config = make_config(default_agent_id=AGENT_ID_B)
+    await fixture.user_handlers.on_message(fixture.context, "Здравствуйте ещё раз")
+
+    session = await fixture.repository.get_session_by_session_id(SESSION_B_BY_ID)
+    assert session is not None
+    assert session.agent_id == AGENT_ID_B
+    assert session.active_agent_id == AGENT_ID_B
+    assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_B_BY_ID
+    assert fixture.ai_runner.run_calls[-1]["client_context"]["agent_id"] == AGENT_ID_B
+
+
+async def test_switched_agent_session_id_backfilled_lazily_on_message() -> None:
+    """``ensure_agent_id`` вызывается для агента, выбранного до появления ``agent_id``."""
+    fixture = make_fixture(config=make_multi_config())
+    await open_session(fixture)
+    await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500)
+    assert (await fixture.repository.get_session_by_session_id(SESSION_A)).agent_id is None
+
+    fixture.config_manager.current_config = make_multi_config_with_ids()
+    await fixture.user_handlers.on_message(fixture.context, "Здравствуйте ещё раз")
+
+    assert (SESSION_A, AGENT_ID_A) in fixture.repository.ensure_calls
+    session = await fixture.repository.get_session_by_session_id(SESSION_A_BY_ID)
+    assert session is not None
+    assert session.agent_id == AGENT_ID_A
+    assert session.active_agent_id == AGENT_ID_A
+    assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_A_BY_ID
+
+
+async def test_agent_rename_keeps_agent_id_binding_and_session_id() -> None:
+    """Переименование агента в ``ai-runner`` не теряет связь: ``agent_id`` и ``session_id`` те же."""
+    fixture = make_fixture(config=make_multi_config_with_ids())
+    await open_session(fixture)
+    await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500)
+
+    fixture.config_manager.current_config = make_multi_config_with_ids(
+        available_agents=[
+            AgentOption(agent_name=AGENT_B, agent_id=AGENT_ID_B, title="Стоматология"),
+            AgentOption(agent_name=RENAMED_AGENT_A, agent_id=AGENT_ID_A, title="Оператор"),
+        ],
+    )
+    await fixture.user_handlers.on_message(fixture.context, "Вы здесь?")
+
+    assert fixture.ai_runner.run_calls[-1]["agent_name"] == RENAMED_AGENT_A
+    assert fixture.ai_runner.run_calls[-1]["session_id"] == SESSION_A_BY_ID
+    assert fixture.ai_runner.run_calls[-1]["client_context"]["agent_id"] == AGENT_ID_A
+    session = await fixture.repository.get_session_by_session_id(SESSION_A_BY_ID)
+    assert session is not None
+    assert session.active_agent == RENAMED_AGENT_A
+    assert session.agent_id == AGENT_ID_A
+
+
+async def test_escalation_survives_agent_rename() -> None:
+    """Открытый тикет остаётся привязанным к сессии после переименования агента."""
+    fixture = make_fixture(config=make_multi_config_with_ids())
+    await open_session(fixture)
+    await fixture.user_handlers.on_agent_selected(fixture.context, AGENT_A, message_id=500)
+    await fixture.operator_handlers.handle_escalation(
+        make_event(7, session_id=SESSION_A_BY_ID, agent_name=AGENT_A),
+    )
+    escalated = await fixture.repository.get_session_by_session_id(SESSION_A_BY_ID)
+    assert escalated is not None and escalated.topic_id is not None
+
+    fixture.config_manager.current_config = make_multi_config_with_ids(
+        available_agents=[
+            AgentOption(agent_name=AGENT_B, agent_id=AGENT_ID_B, title="Стоматология"),
+            AgentOption(agent_name=RENAMED_AGENT_A, agent_id=AGENT_ID_A, title="Оператор"),
+        ],
+    )
+    await fixture.user_handlers.on_message(fixture.context, "Оператор, вы здесь?")
+
+    session = await fixture.repository.get_session_by_session_id(SESSION_A_BY_ID)
+    assert session is not None
+    assert session.is_escalated is True
+    assert session.topic_id == escalated.topic_id
+    assert session.active_agent == RENAMED_AGENT_A
+    assert session.agent_id == AGENT_ID_A
+    # Сообщение ушло в тот же топик, а не в новый.
+    assert fixture.gateway.html_messages[-1].thread_id == escalated.topic_id
+    assert fixture.ai_runner.run_calls == []
