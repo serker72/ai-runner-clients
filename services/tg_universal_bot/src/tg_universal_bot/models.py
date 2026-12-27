@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, String, UniqueConstraint, func
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ai_runner_client.db.base import make_schema_base
@@ -32,6 +32,8 @@ class UserSession(Base):
     chat_id: Mapped[int] = mapped_column(BigInteger, nullable=False)
     service_code: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
     active_agent: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Устойчивая привязка к агенту (``agents.id`` в ai-runner); NULL — старый конфиг без ``agent_id``.
+    active_agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,
@@ -64,6 +66,8 @@ class UserAgentSession(Base):
         nullable=False,
     )
     agent_name: Mapped[str] = mapped_column(String(255), nullable=False)
+    # Устойчивая привязка к агенту (``agents.id`` в ai-runner); NULL — до ленивого заполнения.
+    agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     session_id: Mapped[str] = mapped_column(String(255), nullable=False, unique=True, index=True)
     is_escalated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
     topic_id: Mapped[int | None] = mapped_column(BigInteger, nullable=True, index=True)

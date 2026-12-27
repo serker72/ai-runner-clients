@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, String, Text, func
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ai_runner_client.db.base import make_schema_base
@@ -35,6 +35,8 @@ class ChatSession(Base):
 
     session_id: Mapped[str] = mapped_column(String(255), primary_key=True)
     service_code: Mapped[str] = mapped_column(String(128), nullable=False, index=True)
+    # Устойчивая привязка к агенту (``agents.id`` в ai-runner); NULL — старый конфиг без ``agent_id``.
+    agent_id: Mapped[int | None] = mapped_column(Integer, nullable=True, index=True)
     visitor_name: Mapped[str | None] = mapped_column(String(255), nullable=True)
     page_url: Mapped[str | None] = mapped_column(Text, nullable=True)
     is_escalated: Mapped[bool] = mapped_column(Boolean, nullable=False, default=False, server_default="false")
