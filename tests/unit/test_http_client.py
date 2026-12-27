@@ -69,7 +69,7 @@ async def test_register_client_sends_schema_and_defaults(
     assert response.is_active is True
 
 
-async def test_run_agent_serializes_client_context(
+async def test_run_agent_calls_agent_id_route_without_name_fallback(
     client_factory: Callable[..., AiRunnerClient],
 ) -> None:
     captured: dict[str, Any] = {}
@@ -91,17 +91,20 @@ async def test_run_agent_serializes_client_context(
     context = {"channel": "telegram", "service_code": "tg_demo", "user_id": 42}
     async with client_factory(handler) as client:
         response = await client.run_agent(
-            "Dental Support",
+            17,
             prompt="Нужен человек",
-            session_id="tg:tg_demo:42",
+            session_id="tg:tg_demo:42:17",
             client_context=context,
         )
 
-    assert captured["path"] == "/api/v1/agents/Dental Support/run"
-    assert captured["raw_path"] == b"/api/v1/agents/Dental%20Support/run"
+    # Строго по agent_id: имя агента не участвует в маршруте.
+    assert captured["path"] == "/api/v1/agents/17/run"
+    assert captured["raw_path"] == b"/api/v1/agents/17/run"
+    # agent_id больше не передаётся в client_context — он в маршруте.
+    assert "agent_id" not in captured["body"]["client_context"]
     assert captured["body"] == {
         "prompt": "Нужен человек",
-        "session_id": "tg:tg_demo:42",
+        "session_id": "tg:tg_demo:42:17",
         "client_context": context,
     }
     assert response.agent == "Dental Support"

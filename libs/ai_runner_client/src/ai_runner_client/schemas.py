@@ -9,7 +9,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 
 class RunRequest(BaseModel):
-    """Тело запроса ``POST /api/v1/agents/{agent_name}/run``."""
+    """Тело запроса ``POST /api/v1/agents/{agent_id}/run``."""
 
     prompt: str
     session_id: str

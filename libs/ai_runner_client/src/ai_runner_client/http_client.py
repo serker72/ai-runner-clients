@@ -78,16 +78,21 @@ class AiRunnerClient:
 
     async def run_agent(
         self,
-        agent_name: str,
+        agent_id: int,
         prompt: str,
         session_id: str,
         client_context: dict[str, Any] | None = None,
     ) -> RunResponse:
-        """Запускает агента в рамках сессии."""
+        """Запускает агента в рамках сессии.
+
+        Идентификатор агента передаётся только в маршруте: привязка по имени
+        агента не поддерживается, чтобы переименование агента в ``ai-runner``
+        не рвало связь с существующими сессиями.
+        """
         payload = RunRequest(prompt=prompt, session_id=session_id, client_context=client_context)
         response = await self._request(
             "POST",
-            f"{API_PREFIX}/agents/{agent_name}/run",
+            f"{API_PREFIX}/agents/{agent_id}/run",
             json_body=payload.model_dump(mode="json"),
         )
         return RunResponse.model_validate(response.json())
