@@ -171,7 +171,7 @@ ai-runner-clients/
 Реализуй `AiRunnerClient` поверх `httpx.AsyncClient` с заголовком `X-API-Key` и настраиваемыми таймаутами/ретраями (на 502/503/504 и сетевые ошибки):
 - `register_client(service_code: str, display_name: str, config_model: type[BaseModel]) -> ClientConfigResponse` -> `POST /api/v1/clients/register` с `config_schema = config_model.model_json_schema()` и `default_config = config_model().model_dump()`.
 - `get_client_config(service_code: str) -> ClientConfigResponse` -> `GET /api/v1/clients/{service_code}/config`.
-- `run_agent(agent_name: str, prompt: str, session_id: str, client_context: dict[str, Any] | None = None) -> RunResponse` -> `POST /api/v1/agents/{agent_name}/run`.
+- `run_agent(agent_id: int, prompt: str, session_id: str, client_context: dict[str, Any] | None = None) -> RunResponse` -> `POST /api/v1/agents/{agent_id}/run` (актуализировано в Шаге 11; изначально контракт был по `agent_name`).
 - `release_session(session_id: str) -> SessionStatusResponse` -> `POST /api/v1/sessions/{session_id}/release`.
 
 ### 2.4. Менеджер конфига и hot-reload (`config_manager.py`)
