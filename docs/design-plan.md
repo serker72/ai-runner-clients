@@ -523,3 +523,31 @@ class WebWidgetConfig(BaseModel):
 ### 9.3. Тесты и проверка
 1. Unit-тесты на форматирование ответа в `multi`/`single`: заголовок агента, экранирование HTML, конвертация Markdown, разбиение длинного ответа (заголовок только в первом чанке), обновление текста меню при переключении агента.
 2. Прогнать `make lint` и `make test`.
+
+---
+
+## Шаг 10. Переход с привязки по `agent_name` / slug на устойчивую привязку по `agent_id` (Expand-фаза)
+
+Цель: подготовить схему БД, конфиги и логику обоих клиентских сервисов к привязке к агенту по `agent_id` (`agents.id` в `ai-runner`, тип `int4` / `Integer`), сохранив **полную обратную совместимость** со старыми конфигами (только `agent_name`) и без обязательного backfill в миграции.
+
+### 10.1. Миграции БД (Alembic) и SQLAlchemy-модели
+Добавить nullable-колонки с индексами, НЕ удаляя существующие `agent_name` / `active_agent` и НЕ выполняя backfill внутри миграции:
+- `tg_bot.user_agent_sessions`: `agent_id: int | None` (`Integer`, nullable, index).
+- `tg_bot.user_sessions`: `active_agent_id: int | None` (`Integer`, nullable, index).
+- `web_widget.chat_sessions`: `agent_id: int | None` (`Integer`, nullable, index).
+
+### 10.2. Схемы конфигурации сервисов (`bot_config.py`, `widget_config.py`)
+- `TelegramBotConfig.default_agent_id: int | None = None` и `WebWidgetConfig.default_agent_id: int | None = None` рядом с `default_agent`.
+- `AgentOption.agent_id: int | None = None` рядом с `agent_name` (в `tg_universal_bot`).
+- `default_agent` и `agent_name` остаются fallback на переходный период; валидируются оба варианта конфига (старый и новый).
+- Хелпер `resolve_agent_id(config, agent_name)` (в `bot_config.py`): сначала `available_agents[i].agent_id`, затем `default_agent_id` для `default_agent`, иначе `None` (fallback по имени).
+
+### 10.3. Генерация `session_id` и резолв агента
+- `build_session_id(service_code, user_id, agent, agent_id=None)` в `tg_universal_bot`: при известном `agent_id` формат `tg:{service_code}:{user_id}:{agent_id}`, иначе прежний `tg:{service_code}:{user_id}:{agent_slug}`.
+- При выборе агента и старте/обработке сессии в обоих сервисах: приоритет `agent_id`, fallback по `agent_name`.
+- **Ленивое заполнение (lazy backfill):** если при обработке сообщения найден `agent_id`, а в существующей записи `tg_bot.user_agent_sessions` / `tg_bot.user_sessions` / `web_widget.chat_sessions` поле `agent_id` / `active_agent_id` ещё `NULL`, обновить его и (для `tg_universal_bot`) привести `session_id` к формату `:{agent_id}` (переименование пропускается, если целевой `session_id` занят другой строкой).
+- При вызове API `ai-runner` передавать `agent_id` в `client_context` (путь `/agents/{agent_name}/run` и `RunRequest` публичного контракта не меняются — `agent_name` остаётся для обратной совместимости и логов).
+
+### 10.4. Тесты и проверка
+1. Unit-тесты: валидация старого и нового конфигов; выбор агента и сохранение `agent_id` / `active_agent_id`; ленивое заполнение при `agent_id IS NULL`; формат `session_id` с `agent_id` и fallback на slug; сценарий переименования агента (связь по `agent_id` и `session_id` не теряется).
+2. Прогнать `pytest`, `ruff`, `mypy`.
