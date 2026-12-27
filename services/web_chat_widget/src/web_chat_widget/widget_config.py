@@ -34,6 +34,10 @@ class WebWidgetConfig(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     default_agent: str = Field(default="Dental Support", description="Агент ai-runner по умолчанию")
+    default_agent_id: int | None = Field(
+        default=None,
+        description="Идентификатор агента по умолчанию в ai-runner (agents.id); fallback — default_agent",
+    )
     allowed_origins: list[str] = Field(
         default_factory=lambda: ["*"],
         description="Разрешённые Origin для встраивания виджета (CORS и GET /widget/config)",

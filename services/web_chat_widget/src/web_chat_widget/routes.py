@@ -249,6 +249,7 @@ async def chat(
         service_code=services.service_code,
         visitor_name=websocket.query_params.get("visitor_name"),
         page_url=websocket.query_params.get("page_url"),
+        agent_id=config.default_agent_id,
     )
     await services.connections.connect(session_id, websocket)
     logger.info(
@@ -365,6 +366,10 @@ async def _handle_user_message(services: WidgetServices, session_id: str, text: 
     session = await services.repository.get_session(session_id)
     if session is None:  # pragma: no cover - сессия создана при подключении
         return
+    if session.agent_id is None and config.default_agent_id is not None:
+        # Ленивый backfill: сессия создана по старому конфигу, новый уже знает agent_id.
+        refreshed = await services.repository.ensure_agent_id(session_id, config.default_agent_id)
+        session = refreshed or session
 
     if await _release_expired_escalation(services, session):
         session = await services.repository.get_session(session_id)
@@ -410,17 +415,21 @@ async def _run_agent(
     config: WebWidgetConfig,
 ) -> None:
     """Вызывает агента ``ai-runner`` и отправляет его ответ в сокеты сессии."""
+    agent_id = config.default_agent_id
+    client_context: dict[str, Any] = {
+        "channel": "web",
+        "service_code": services.service_code,
+        "page_url": session.page_url,
+        "full_name": session.visitor_name,
+    }
+    if agent_id is not None:
+        client_context["agent_id"] = agent_id
     try:
         response = await services.ai_runner.run_agent(
             config.default_agent,
             text,
             session.session_id,
-            client_context={
-                "channel": "web",
-                "service_code": services.service_code,
-                "page_url": session.page_url,
-                "full_name": session.visitor_name,
-            },
+            client_context=client_context,
         )
     except httpx.HTTPError:
         logger.exception(
@@ -428,6 +437,7 @@ async def _run_agent(
             extra={
                 "session_id": session.session_id,
                 "agent": config.default_agent,
+                "agent_id": agent_id,
                 "service_code": services.service_code,
             },
         )

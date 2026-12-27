@@ -33,6 +33,8 @@ class SessionSnapshot:
     last_escalation_id: int | None
     escalation_activity_at: datetime | None = None
     escalation_expires_at: datetime | None = None
+    # Устойчивая привязка к агенту (``None`` — запись создана до Expand-фазы).
+    agent_id: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -82,6 +84,7 @@ def to_session_snapshot(row: ChatSession) -> SessionSnapshot:
         last_escalation_id=row.last_escalation_id,
         escalation_activity_at=row.escalation_activity_at,
         escalation_expires_at=row.escalation_expires_at,
+        agent_id=row.agent_id,
     )
 
 
@@ -148,14 +151,20 @@ class ChatRepository:
         service_code: str,
         visitor_name: str | None = None,
         page_url: str | None = None,
+        agent_id: int | None = None,
     ) -> SessionSnapshot:
-        """Возвращает сессию, создавая её при первом обращении и обновляя контекст визита."""
+        """Возвращает сессию, создавая её при первом обращении и обновляя контекст визита.
+
+        ``agent_id`` заполняется только если в записи он ещё ``NULL`` (ленивый
+        backfill при переходе на устойчивую привязку к агенту).
+        """
         async with self._sessions() as session:
             row = await session.get(ChatSession, session_id)
             if row is None:
                 row = ChatSession(
                     session_id=session_id,
                     service_code=service_code,
+                    agent_id=agent_id,
                     visitor_name=visitor_name,
                     page_url=page_url,
                     is_escalated=False,
@@ -166,7 +175,20 @@ class ChatRepository:
                     row.visitor_name = visitor_name
                 if page_url:
                     row.page_url = page_url
+                if row.agent_id is None and agent_id is not None:
+                    row.agent_id = agent_id
             await session.commit()
+            return to_session_snapshot(row)
+
+    async def ensure_agent_id(self, session_id: str, agent_id: int) -> SessionSnapshot | None:
+        """Ленивое заполнение ``agent_id`` у существующей сессии (``NULL`` -> ``agent_id``)."""
+        async with self._sessions() as session:
+            row = await self._select_session(session, ChatSession.session_id == session_id)
+            if row is None:
+                return None
+            if row.agent_id is None:
+                row.agent_id = agent_id
+                await session.commit()
             return to_session_snapshot(row)
 
     async def get_session(self, session_id: str) -> SessionSnapshot | None:
