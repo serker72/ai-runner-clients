@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Protocol
@@ -14,6 +15,8 @@ from ai_runner_client.escalation_release import EscalationReleaseOutcome
 from ai_runner_client.escalation_timeout import TimeoutSessionState
 from tg_universal_bot.bot_config import agent_slug
 from tg_universal_bot.models import UserAgentSession, UserSession
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -31,6 +34,9 @@ class SessionSnapshot:
     cancel_message_id: int | None = None
     escalation_activity_at: datetime | None = None
     escalation_expires_at: datetime | None = None
+    # Устойчивая привязка к агенту (``None`` — запись создана до Expand-фазы).
+    agent_id: int | None = None
+    active_agent_id: int | None = None
 
 
 class SessionRepository(Protocol):
@@ -44,6 +50,7 @@ class SessionRepository(Protocol):
         service_code: str,
         default_agent: str,
         session_id: str,
+        default_agent_id: int | None = None,
     ) -> SessionSnapshot: ...
 
     async def get_session_by_session_id(self, session_id: str) -> SessionSnapshot | None: ...
@@ -52,7 +59,22 @@ class SessionRepository(Protocol):
 
     async def get_session_by_topic_id(self, topic_id: int) -> SessionSnapshot | None: ...
 
-    async def set_active_agent(self, *, user_id: int, agent: str, session_id: str) -> SessionSnapshot: ...
+    async def set_active_agent(
+        self,
+        *,
+        user_id: int,
+        agent: str,
+        session_id: str,
+        agent_id: int | None = None,
+    ) -> SessionSnapshot: ...
+
+    async def ensure_agent_id(
+        self,
+        *,
+        session_id: str,
+        agent_id: int,
+        agent_name: str | None = None,
+    ) -> SessionSnapshot | None: ...
 
     async def set_escalated(self, session_id: str, *, is_escalated: bool) -> None: ...
 
@@ -80,9 +102,19 @@ class SessionRepository(Protocol):
     async def get_escalated_sessions(self, *, service_code: str | None = None) -> list[SessionSnapshot]: ...
 
 
-def build_session_id(service_code: str, user_id: int, agent: str) -> str:
-    """``session_id`` в формате ``tg:<service_code>:<user_id>:<agent_slug>``."""
-    return f"tg:{service_code}:{user_id}:{agent_slug(agent)}"
+def build_session_id(
+    service_code: str,
+    user_id: int,
+    agent: str,
+    agent_id: int | None = None,
+) -> str:
+    """``session_id`` в формате ``tg:<service_code>:<user_id>:<agent_id>``.
+
+    Пока ``agent_id`` неизвестен (старый конфиг), сохраняется прежний формат
+    с ``agent_slug`` — обратная совместимость с уже созданными сессиями ядра.
+    """
+    suffix = str(agent_id) if agent_id is not None else agent_slug(agent)
+    return f"tg:{service_code}:{user_id}:{suffix}"
 
 
 def to_snapshot(user: UserSession, agent_session: UserAgentSession) -> SessionSnapshot:
@@ -99,6 +131,8 @@ def to_snapshot(user: UserSession, agent_session: UserAgentSession) -> SessionSn
         cancel_message_id=agent_session.cancel_message_id,
         escalation_activity_at=agent_session.escalation_activity_at,
         escalation_expires_at=agent_session.escalation_expires_at,
+        agent_id=agent_session.agent_id,
+        active_agent_id=user.active_agent_id,
     )
 
 
@@ -155,6 +189,7 @@ class TgSessionRepository:
         service_code: str,
         default_agent: str,
         session_id: str,
+        default_agent_id: int | None = None,
     ) -> SessionSnapshot:
         async with self._sessions() as session:
             user = await session.get(UserSession, user_id)
@@ -164,6 +199,7 @@ class TgSessionRepository:
                     chat_id=chat_id,
                     service_code=service_code,
                     active_agent=default_agent,
+                    active_agent_id=default_agent_id,
                 )
                 session.add(user)
                 await session.flush()
@@ -173,18 +209,40 @@ class TgSessionRepository:
                 if user.chat_id != chat_id:
                     user.chat_id = chat_id
                 active_agent = user.active_agent
-                active_session_id = build_session_id(user.service_code, user.user_id, active_agent)
+                # Ленивое заполнение: запись создана по старому конфигу, а новый уже знает agent_id.
+                if user.active_agent_id is None and default_agent_id is not None and active_agent == default_agent:
+                    user.active_agent_id = default_agent_id
+                active_session_id = build_session_id(
+                    user.service_code,
+                    user.user_id,
+                    active_agent,
+                    user.active_agent_id,
+                )
 
-            agent_session = await self._select_agent_by_user_and_agent(session, user_id, active_agent)
+            agent_session = await self._select_agent_by_user_identity(
+                session,
+                user_id,
+                active_agent,
+                user.active_agent_id,
+            )
             if agent_session is None:
                 agent_session = UserAgentSession(
                     user_id=user_id,
                     agent_name=active_agent,
+                    agent_id=user.active_agent_id,
                     session_id=active_session_id,
                     is_escalated=False,
                 )
                 session.add(agent_session)
                 await session.flush()
+            else:
+                await self._backfill_agent_identity(
+                    session,
+                    agent_session,
+                    agent_id=user.active_agent_id,
+                    agent_name=active_agent,
+                    service_code=user.service_code,
+                )
             await session.commit()
             return to_snapshot(user, agent_session)
 
@@ -203,27 +261,90 @@ class TgSessionRepository:
             user = await session.get(UserSession, user_id)
             if user is None:
                 return None
-            agent_session = await self._select_agent_by_user_and_agent(session, user_id, user.active_agent)
+            agent_session = await self._select_agent_by_user_identity(
+                session,
+                user_id,
+                user.active_agent,
+                user.active_agent_id,
+            )
             if agent_session is None:
                 return None
             return to_snapshot(user, agent_session)
 
-    async def set_active_agent(self, *, user_id: int, agent: str, session_id: str) -> SessionSnapshot:
+    async def set_active_agent(
+        self,
+        *,
+        user_id: int,
+        agent: str,
+        session_id: str,
+        agent_id: int | None = None,
+    ) -> SessionSnapshot:
         async with self._sessions() as session:
             user = await session.get(UserSession, user_id)
             if user is None:
                 raise LookupError(f"session for user {user_id} is not initialized")
             user.active_agent = agent
-            agent_session = await self._select_agent_by_user_and_agent(session, user_id, agent)
+            # Привязка всегда отражает выбранного агента: старый конфиг сбрасывает её в NULL.
+            user.active_agent_id = agent_id
+            agent_session = await self._select_agent_by_user_identity(session, user_id, agent, agent_id)
             if agent_session is None:
                 agent_session = UserAgentSession(
                     user_id=user_id,
                     agent_name=agent,
+                    agent_id=agent_id,
                     session_id=session_id,
                     is_escalated=False,
                 )
                 session.add(agent_session)
                 await session.flush()
+            else:
+                await self._backfill_agent_identity(
+                    session,
+                    agent_session,
+                    agent_id=agent_id,
+                    agent_name=agent,
+                    service_code=user.service_code,
+                )
+            await session.commit()
+            return to_snapshot(user, agent_session)
+
+    async def ensure_agent_id(
+        self,
+        *,
+        session_id: str,
+        agent_id: int,
+        agent_name: str | None = None,
+    ) -> SessionSnapshot | None:
+        """Ленивое заполнение ``agent_id`` у существующей записи (``NULL`` -> ``agent_id``).
+
+        Для ``tg_universal_bot`` заодно приводит ``session_id`` к формату с
+        ``:{agent_id}`` и обновляет ``agent_name``, если агент переименован в
+        ``ai-runner`` (``agent_name`` из свежего конфига). Уже заполненная
+        привязка по ``agent_id`` не перезаписывается.
+        """
+        async with self._sessions() as session:
+            agent_session = await self._select_agent(session, UserAgentSession.session_id == session_id)
+            if agent_session is None:
+                return None
+            user = await session.get(UserSession, agent_session.user_id)
+            if user is None:
+                return None
+            previous_name = agent_session.agent_name
+            await self._backfill_agent_identity(
+                session,
+                agent_session,
+                agent_id=agent_id,
+                agent_name=agent_name,
+                service_code=user.service_code,
+            )
+            if (
+                agent_name is not None
+                and agent_session.agent_name != previous_name
+                and user.active_agent == previous_name
+            ):
+                user.active_agent = agent_name
+            if user.active_agent == agent_session.agent_name and user.active_agent_id is None:
+                user.active_agent_id = agent_id
             await session.commit()
             return to_snapshot(user, agent_session)
 
@@ -352,11 +473,88 @@ class TgSessionRepository:
         return result.scalar_one_or_none()
 
     @staticmethod
-    async def _select_agent_by_user_and_agent(
+    async def _backfill_agent_identity(
+        session: AsyncSession,
+        row: UserAgentSession,
+        *,
+        agent_id: int | None,
+        service_code: str,
+        agent_name: str | None = None,
+    ) -> None:
+        """Ленивое заполнение ``agent_id``, синхронизация имени и ``session_id``.
+
+        Заполняется только ``NULL``: запись, уже привязанная по ``agent_id``, не
+        перезаписывается. Переименование ``agent_name``/``session_id``
+        пропускается, если целевое значение занято другой строкой (уникальный
+        индекс).
+        """
+        if agent_name is not None and row.agent_name != agent_name:
+            conflict = await session.scalar(
+                select(UserAgentSession.id).where(
+                    UserAgentSession.user_id == row.user_id,
+                    UserAgentSession.agent_name == agent_name,
+                    UserAgentSession.id != row.id,
+                )
+            )
+            if conflict is None:
+                row.agent_name = agent_name
+        if agent_id is None or row.agent_id is not None:
+            return
+        row.agent_id = agent_id
+        previous_session_id = row.session_id
+        target_session_id = build_session_id(service_code, row.user_id, row.agent_name, agent_id)
+        if target_session_id == previous_session_id:
+            return
+        taken = await session.scalar(
+            select(UserAgentSession.id).where(
+                UserAgentSession.session_id == target_session_id,
+                UserAgentSession.id != row.id,
+            )
+        )
+        if taken is not None:
+            logger.warning(
+                "session_id migration skipped: target is already taken",
+                extra={
+                    "service_code": service_code,
+                    "session_id": previous_session_id,
+                    "target_session_id": target_session_id,
+                    "agent_id": agent_id,
+                },
+            )
+            return
+        row.session_id = target_session_id
+        logger.info(
+            "session_id migrated to agent_id format",
+            extra={
+                "service_code": service_code,
+                "session_id": target_session_id,
+                "previous_session_id": previous_session_id,
+                "agent_id": agent_id,
+            },
+        )
+
+    @staticmethod
+    async def _select_agent_by_user_identity(
         session: AsyncSession,
         user_id: int,
         agent_name: str,
+        agent_id: int | None = None,
     ) -> UserAgentSession | None:
+        """Ищет поагентную сессию пользователя: сначала по ``agent_id``, затем по имени.
+
+        Приоритет ``agent_id`` сохраняет связь после переименования агента в
+        ``ai-runner``; fallback по ``agent_name`` работает для старых конфигов.
+        """
+        if agent_id is not None:
+            result = await session.execute(
+                select(UserAgentSession).where(
+                    UserAgentSession.user_id == user_id,
+                    UserAgentSession.agent_id == agent_id,
+                )
+            )
+            row = result.scalar_one_or_none()
+            if row is not None:
+                return row
         result = await session.execute(
             select(UserAgentSession).where(
                 UserAgentSession.user_id == user_id,

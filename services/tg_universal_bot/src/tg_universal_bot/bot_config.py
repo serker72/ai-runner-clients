@@ -14,6 +14,10 @@ class AgentOption(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     agent_name: str = Field(description="Имя агента в ai-runner (используется в /run)")
+    agent_id: int | None = Field(
+        default=None,
+        description="Идентификатор агента в ai-runner (agents.id); устойчивая привязка вместо agent_name",
+    )
     title: str = Field(description="Подпись кнопки для пользователя")
     description: str = Field(default="", description="Короткое описание агента")
 
@@ -28,6 +32,10 @@ class TelegramBotConfig(BaseModel):
         description="single — один агент без выбора, multi — inline-клавиатура из available_agents",
     )
     default_agent: str = Field(default="Dental Support", description="Агент по умолчанию")
+    default_agent_id: int | None = Field(
+        default=None,
+        description="Идентификатор агента по умолчанию в ai-runner (agents.id); fallback — default_agent",
+    )
     available_agents: list[AgentOption] = Field(
         default_factory=list,
         description="Доступные агенты для режима multi",
@@ -87,3 +95,36 @@ def agent_slug(agent_name: str) -> str:
     """Стабильный слаг агента для ``session_id`` (``tg:<service>:<user>:<slug>``)."""
     slug = re.sub(r"[^a-z0-9]+", "-", agent_name.strip().lower()).strip("-")
     return slug or "default"
+
+
+def resolve_agent_id(config: TelegramBotConfig, agent_name: str) -> int | None:
+    """Идентификатор агента из конфига: ``available_agents`` -> ``default_agent_id`` -> ``None``.
+
+    ``None`` означает, что конфиг ещё старый (только ``agent_name``): вызывающий
+    код обязан откатиться на привязку по имени.
+    """
+    for option in config.available_agents:
+        if option.agent_name != agent_name:
+            continue
+        if option.agent_id is not None:
+            return option.agent_id
+        if agent_name == config.default_agent:
+            return config.default_agent_id
+        return None
+    if agent_name == config.default_agent:
+        return config.default_agent_id
+    return None
+
+
+def resolve_agent_name_by_id(config: TelegramBotConfig, agent_id: int) -> str | None:
+    """Актуальное имя агента по ``agent_id`` (``None`` — агент в конфиге не найден).
+
+    Нужно для сценария переименования: связь хранится по ``agent_id``, а имя
+    подтягивается из свежего конфига.
+    """
+    if config.default_agent_id == agent_id:
+        return config.default_agent
+    for option in config.available_agents:
+        if option.agent_id == agent_id:
+            return option.agent_name
+    return None

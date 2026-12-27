@@ -11,10 +11,15 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from ai_runner_client.escalation_release import ReleaseReason
-from tg_universal_bot.bot_config import AgentOption, TelegramBotConfig, agent_slug
+from tg_universal_bot.bot_config import (
+    AgentOption,
+    TelegramBotConfig,
+    resolve_agent_id,
+    resolve_agent_name_by_id,
+)
 from tg_universal_bot.formatting import format_agent_menu_text, format_assistant_message, format_user_message
 from tg_universal_bot.ports import AgentRunner, ConfigProvider, TelegramGateway
-from tg_universal_bot.repository import SessionRepository, SessionSnapshot
+from tg_universal_bot.repository import SessionRepository, SessionSnapshot, build_session_id
 
 if TYPE_CHECKING:
     from tg_universal_bot.release import SessionReleaser
@@ -38,11 +43,6 @@ class UserContext:
     chat_id: int
     username: str | None = None
     full_name: str = ""
-
-
-def build_session_id(service_code: str, user_id: int, agent: str) -> str:
-    """``session_id`` в формате ``tg:<service_code>:<user_id>:<agent_slug>``."""
-    return f"tg:{service_code}:{user_id}:{agent_slug(agent)}"
 
 
 class UserHandlers:
@@ -86,6 +86,7 @@ class UserHandlers:
         # тикета останутся висеть, а topic_id будет уже потерян.
         await self._release_active_escalation(ctx)
         session = await self._get_or_create(ctx, config)
+        session = await self._sync_agent_id(session, config)
         if config.mode == "multi":
             await self._send_agent_choice(ctx, session.active_agent)
             return
@@ -112,8 +113,14 @@ class UserHandlers:
             await self._gateway.send_text(ctx.chat_id, config.maintenance_message)
             return False
         session = await self._get_or_create(ctx, config)
-        session_id = build_session_id(self._service_code, ctx.user_id, agent)
-        await self._repository.set_active_agent(user_id=ctx.user_id, agent=agent, session_id=session_id)
+        agent_id = resolve_agent_id(config, agent)
+        session_id = build_session_id(self._service_code, ctx.user_id, agent, agent_id)
+        await self._repository.set_active_agent(
+            user_id=ctx.user_id,
+            agent=agent,
+            session_id=session_id,
+            agent_id=agent_id,
+        )
         # Повторный выбор текущего агента: меню уже актуально, редактировать нечего.
         if message_id is not None and session.active_agent != agent:
             await self._gateway.edit_agent_choice(
@@ -125,7 +132,12 @@ class UserHandlers:
             )
         logger.info(
             "active agent switched",
-            extra={"session_id": session_id, "agent": agent, "service_code": self._service_code},
+            extra={
+                "session_id": session_id,
+                "agent": agent,
+                "agent_id": agent_id,
+                "service_code": self._service_code,
+            },
         )
         await self._gateway.send_text(ctx.chat_id, f"✅ Активный ассистент: {self._agent_title(config, agent)}")
         return True
@@ -137,6 +149,7 @@ class UserHandlers:
             await self._gateway.send_text(ctx.chat_id, config.maintenance_message)
             return
         session = await self._get_or_create(ctx, config)
+        session = await self._sync_agent_id(session, config)
 
         if session.is_escalated:
             if await self._release_if_expired(session):
@@ -152,12 +165,16 @@ class UserHandlers:
                 session.active_agent,
                 text,
                 session.session_id,
-                self._client_context(ctx),
+                self._client_context(ctx, agent_id=session.agent_id),
             )
         except httpx.HTTPError:
             logger.exception(
                 "ai-runner run failed",
-                extra={"session_id": session.session_id, "agent": session.active_agent},
+                extra={
+                    "session_id": session.session_id,
+                    "agent": session.active_agent,
+                    "agent_id": session.agent_id,
+                },
             )
             await self._gateway.send_text(ctx.chat_id, config.error_fallback_message)
             return
@@ -299,17 +316,39 @@ class UserHandlers:
         return agent
 
     async def _get_or_create(self, ctx: UserContext, config: TelegramBotConfig) -> SessionSnapshot:
-        session_id = build_session_id(self._service_code, ctx.user_id, config.default_agent)
+        default_agent_id = resolve_agent_id(config, config.default_agent)
+        session_id = build_session_id(self._service_code, ctx.user_id, config.default_agent, default_agent_id)
         return await self._repository.get_or_create_session(
             user_id=ctx.user_id,
             chat_id=ctx.chat_id,
             service_code=self._service_code,
             default_agent=config.default_agent,
             session_id=session_id,
+            default_agent_id=default_agent_id,
         )
 
-    def _client_context(self, ctx: UserContext) -> dict[str, Any]:
-        return {
+    async def _sync_agent_id(self, session: SessionSnapshot, config: TelegramBotConfig) -> SessionSnapshot:
+        """Ленивое заполнение ``agent_id`` и синхронизация имени агента (Expand-фаза).
+
+        Нужно для записей, созданных по старому конфигу, и для переименованных в
+        ``ai-runner`` агентов: связь восстанавливается по имени (или уже есть по
+        ``agent_id``), после чего закрепляется по ``agent_id`` и актуальному имени.
+        """
+        agent_id = session.agent_id if session.agent_id is not None else resolve_agent_id(config, session.active_agent)
+        if agent_id is None:
+            return session
+        current_name = resolve_agent_name_by_id(config, agent_id)
+        if session.agent_id == agent_id and (current_name is None or current_name == session.active_agent):
+            return session
+        refreshed = await self._repository.ensure_agent_id(
+            session_id=session.session_id,
+            agent_id=agent_id,
+            agent_name=current_name,
+        )
+        return refreshed or session
+
+    def _client_context(self, ctx: UserContext, *, agent_id: int | None = None) -> dict[str, Any]:
+        context: dict[str, Any] = {
             "channel": "telegram",
             "service_code": self._service_code,
             "chat_id": ctx.chat_id,
@@ -317,3 +356,6 @@ class UserHandlers:
             "username": ctx.username,
             "full_name": ctx.full_name,
         }
+        if agent_id is not None:
+            context["agent_id"] = agent_id
+        return context
