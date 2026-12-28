@@ -13,6 +13,8 @@ from ai_runner_client.schemas import (
     ClientConfigResponse,
     RunRequest,
     RunResponse,
+    SessionMessageResponse,
+    SessionMessageRole,
     SessionStatusResponse,
 )
 from ai_runner_client.settings import secret_value
@@ -101,6 +103,26 @@ class AiRunnerClient:
         """Возвращает сессию от оператора к ИИ."""
         response = await self._request("POST", f"{API_PREFIX}/sessions/{session_id}/release")
         return SessionStatusResponse.model_validate(response.json())
+
+    async def save_session_message(
+        self,
+        session_id: str,
+        role: SessionMessageRole,
+        content: str,
+        correlation_id: str | None = None,
+    ) -> SessionMessageResponse:
+        """Дописывает реплику оператора или служебное событие в историю сессии."""
+        payload: dict[str, Any] = {
+            "role": role,
+            "content": content,
+            "correlation_id": correlation_id,
+        }
+        response = await self._request(
+            "POST",
+            f"{API_PREFIX}/sessions/{session_id}/messages",
+            json_body=payload,
+        )
+        return SessionMessageResponse.model_validate(response.json())
 
     async def _request(
         self,

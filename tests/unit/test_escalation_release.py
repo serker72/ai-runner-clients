@@ -20,6 +20,7 @@ from ai_runner_client.escalation_timeout import (
     TimeoutSessionState,
     decide_timeout_action,
 )
+from ai_runner_client.session_messages import release_event_text
 from fakes import FakeAmqp, FakeMessage
 
 SERVICE_CODE = "web_test_widget"
@@ -83,6 +84,26 @@ class FakeNotifier:
         self.notices.append((session_id, notice))
 
 
+class FakeMessages:
+    """Фейк рекордера: запоминает system-события, записанные в историю ядра."""
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        self.saved: list[tuple[str, str, str | None]] = []
+        self.error = error
+
+    async def save_system(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        correlation_id: str | None = None,
+    ) -> bool:
+        if self.error is not None:
+            raise self.error
+        self.saved.append((session_id, content, correlation_id))
+        return True
+
+
 NOTICES: dict[str, str] = {
     "operator": "Оператор завершил диалог",
     "user_cancel": "Вы отменили вызов оператора",
@@ -96,6 +117,7 @@ def make_use_case(
     core: FakeCore | None = None,
     closer: FakeCloser | None = None,
     notifier: FakeNotifier | None = None,
+    messages: FakeMessages | None = None,
 ) -> tuple[EscalationReleaseUseCase, FakeStore, FakeCore, FakeCloser, FakeNotifier]:
     store = store or FakeStore()
     core = core or FakeCore()
@@ -108,6 +130,7 @@ def make_use_case(
         notifier=notifier,
         notice_resolver=lambda reason: NOTICES[reason],
         service_code=SERVICE_CODE,
+        messages=messages,
     )
     return use_case, store, core, closer, notifier
 
@@ -127,6 +150,48 @@ async def test_release_closes_ticket_and_notifies_user() -> None:
     assert core.calls == [SESSION_ID]
     assert closer.closed == [(THREAD_ID, "user_cancel")]
     assert notifier.notices == [(SESSION_ID, NOTICES["user_cancel"])]
+
+
+async def test_release_records_system_event_with_escalation_correlation() -> None:
+    messages = FakeMessages()
+    use_case, _, _, _, _ = make_use_case(messages=messages)
+
+    outcome = await use_case.release(SESSION_ID, "timeout")
+
+    assert outcome.released is True
+    assert messages.saved == [
+        (SESSION_ID, release_event_text("timeout"), "escalation:7"),
+    ]
+
+
+async def test_release_without_messages_port_skips_system_event() -> None:
+    use_case, _, _, _, _ = make_use_case()
+
+    outcome = await use_case.release(SESSION_ID, "operator")
+
+    assert outcome.released is True
+
+
+async def test_duplicate_release_does_not_record_system_event() -> None:
+    messages = FakeMessages()
+    use_case, _, _, _, _ = make_use_case(messages=messages)
+
+    await use_case.release(SESSION_ID, "user_cancel")
+    await use_case.release(SESSION_ID, "timeout")
+
+    assert len(messages.saved) == 1
+
+
+async def test_core_failure_does_not_record_system_event() -> None:
+    messages = FakeMessages()
+    core = FakeCore()
+    core.error = httpx.ConnectError("connection refused")
+    use_case, _, _, _, _ = make_use_case(core=core, messages=messages)
+
+    outcome = await use_case.release(SESSION_ID, "operator")
+
+    assert outcome.status == "core_failed"
+    assert messages.saved == []
 
 
 async def test_second_release_is_idempotent() -> None:

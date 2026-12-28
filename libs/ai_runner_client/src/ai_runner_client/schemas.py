@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field
+
+#: Роли сообщений, которые клиентские сервисы дописывают в историю сессии.
+SessionMessageRole = Literal["operator", "system"]
 
 
 class RunRequest(BaseModel):
@@ -40,6 +43,17 @@ class SessionStatusResponse(BaseModel):
 
     session_id: str
     status: str
+
+
+class SessionMessageResponse(BaseModel):
+    """Ответ ``POST /api/v1/sessions/{session_id}/messages``."""
+
+    id: int
+    session_id: str
+    role: str
+    content: str
+    correlation_id: str | None = None
+    created_at: datetime
 
 
 class EscalationEvent(BaseModel):

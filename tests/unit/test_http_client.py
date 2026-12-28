@@ -124,6 +124,57 @@ async def test_release_session(client_factory: Callable[..., AiRunnerClient]) ->
     assert response.status == "ACTIVE"
 
 
+async def test_save_session_message_posts_role_and_content(
+    client_factory: Callable[..., AiRunnerClient],
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["method"] = request.method
+        captured["path"] = request.url.path
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            201,
+            json={
+                "id": 11,
+                "session_id": "tg:tg_demo:42",
+                "role": "operator",
+                "content": "Я на связи",
+                "correlation_id": "escalation:7",
+                "created_at": "2026-01-01T12:00:00Z",
+            },
+        )
+
+    async with client_factory(handler) as client:
+        saved = await client.save_session_message(
+            "tg:tg_demo:42",
+            "operator",
+            "Я на связи",
+            correlation_id="escalation:7",
+        )
+
+    assert captured["method"] == "POST"
+    assert captured["path"] == "/api/v1/sessions/tg:tg_demo:42/messages"
+    assert captured["body"] == {
+        "role": "operator",
+        "content": "Я на связи",
+        "correlation_id": "escalation:7",
+    }
+    assert saved.role == "operator"
+    assert saved.id == 11
+
+
+async def test_save_session_message_raises_on_core_error(
+    client_factory: Callable[..., AiRunnerClient],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(404, json={"detail": "session not found"})
+
+    async with client_factory(handler) as client:
+        with pytest.raises(httpx.HTTPStatusError):
+            await client.save_session_message("s-unknown", "system", "Диалог переведён на оператора.")
+
+
 async def test_retries_on_transient_status(client_factory: Callable[..., AiRunnerClient]) -> None:
     calls: list[int] = []
 

@@ -22,7 +22,15 @@ from ai_runner_client.schemas import (
     EscalationEvent,
     RunRequest,
     RunResponse,
+    SessionMessageResponse,
+    SessionMessageRole,
     SessionStatusResponse,
+)
+from ai_runner_client.session_messages import (
+    ESCALATION_EVENT_TEXT,
+    SessionMessageRecorder,
+    escalation_correlation_id,
+    release_event_text,
 )
 from ai_runner_client.settings import BaseClientEnvSettings, secret_value
 from ai_runner_client.telegram import create_telegram_bot
@@ -30,6 +38,7 @@ from ai_runner_client.telegram import create_telegram_bot
 __version__ = "0.1.0"
 
 __all__ = [
+    "ESCALATION_EVENT_TEXT",
     "AiRunnerClient",
     "BaseClientEnvSettings",
     "ClientConfigResponse",
@@ -45,11 +54,16 @@ __all__ = [
     "ReleaseReason",
     "RunRequest",
     "RunResponse",
+    "SessionMessageRecorder",
+    "SessionMessageResponse",
+    "SessionMessageRole",
     "SessionStatusResponse",
     "TimeoutSessionState",
     "__version__",
     "configure_logging",
     "create_telegram_bot",
     "decide_timeout_action",
+    "escalation_correlation_id",
+    "release_event_text",
     "secret_value",
 ]

@@ -21,6 +21,8 @@ from typing import Literal, Protocol
 
 import httpx
 
+from ai_runner_client.session_messages import escalation_correlation_id, release_event_text
+
 logger = logging.getLogger(__name__)
 
 #: Причина завершения ожидания оператора.
@@ -77,6 +79,18 @@ class UserNotifier(Protocol):
     async def notify(self, session_id: str, notice: str) -> None: ...
 
 
+class SystemEventWriter(Protocol):
+    """Запись служебных событий в историю сессии (реализация — ``SessionMessageRecorder``)."""
+
+    async def save_system(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        correlation_id: str | None = None,
+    ) -> bool: ...
+
+
 #: Резолвер текста уведомления по причине завершения (читает актуальный конфиг).
 NoticeResolver = Callable[[ReleaseReason], str]
 
@@ -90,7 +104,8 @@ class EscalationReleaseUseCase:
        в БД сохраняется (оператор/таймер смогут повторить попытку);
     2. атомарное освобождение в БД — проигравший гонку вызов выходит без побочных
        эффектов;
-    3. закрытие тикета в мосте и уведомление пользователя.
+    3. запись system-события в историю сессии ``ai-runner`` (best-effort);
+    4. закрытие тикета в мосте и уведомление пользователя.
     """
 
     def __init__(
@@ -102,6 +117,7 @@ class EscalationReleaseUseCase:
         notifier: UserNotifier,
         notice_resolver: NoticeResolver,
         service_code: str | None = None,
+        messages: SystemEventWriter | None = None,
     ) -> None:
         self._store = store
         self._core = core
@@ -109,6 +125,7 @@ class EscalationReleaseUseCase:
         self._notifier = notifier
         self._notice_resolver = notice_resolver
         self._service_code = service_code
+        self._messages = messages
 
     async def release(self, session_id: str, reason: ReleaseReason) -> EscalationReleaseOutcome:
         """Освобождает сессию по указанной причине (идемпотентно)."""
@@ -128,6 +145,14 @@ class EscalationReleaseUseCase:
                 extra={"service_code": self._service_code, "session_id": session_id, "reason": reason},
             )
             return EscalationReleaseOutcome(status="already_released", session_id=session_id)
+
+        # Служебное событие в истории ядра: best-effort, ошибки уже поглощены рекордером.
+        if self._messages is not None:
+            await self._messages.save_system(
+                session_id,
+                release_event_text(reason),
+                correlation_id=escalation_correlation_id(released.escalation_id),
+            )
 
         if released.external_thread_id is not None:
             try:
@@ -176,6 +201,7 @@ __all__ = [
     "NoticeResolver",
     "ReleaseReason",
     "ReleaseStatus",
+    "SystemEventWriter",
     "TicketCloser",
     "UserNotifier",
 ]
