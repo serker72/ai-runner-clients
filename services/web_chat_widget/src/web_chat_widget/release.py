@@ -22,7 +22,7 @@ from ai_runner_client.escalation_timeout import (
 from web_chat_widget.bridges.base import OperatorBridge
 from web_chat_widget.connection_manager import ConnectionManager
 from web_chat_widget.payloads import escalation_state_payload, message_payload
-from web_chat_widget.ports import AgentRunner, ConfigProvider
+from web_chat_widget.ports import AgentRunner, ConfigProvider, SessionMessages
 from web_chat_widget.repository import ChatRepository
 from web_chat_widget.widget_config import WebWidgetConfig, effective_timeout_minutes
 
@@ -74,6 +74,7 @@ def create_release_use_case(
     bridge: OperatorBridge,
     connections: ConnectionManager,
     service_code: str,
+    messages: SessionMessages | None = None,
 ) -> EscalationReleaseUseCase:
     """Собирает юзкейс освобождения сессии для виджета."""
     return EscalationReleaseUseCase(
@@ -83,6 +84,7 @@ def create_release_use_case(
         notifier=WidgetSessionNotifier(repository=repository, connections=connections),
         notice_resolver=make_notice_resolver(config),
         service_code=service_code,
+        messages=messages,
     )
 
 

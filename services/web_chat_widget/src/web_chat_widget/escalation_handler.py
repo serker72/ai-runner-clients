@@ -8,7 +8,9 @@ from datetime import datetime
 
 from ai_runner_client.escalation_timeout import EscalationTimer
 from ai_runner_client.schemas import EscalationEvent
+from ai_runner_client.session_messages import ESCALATION_EVENT_TEXT, escalation_correlation_id
 from web_chat_widget.bridges.base import OperatorBridge
+from web_chat_widget.ports import SessionMessages
 from web_chat_widget.repository import ChatSessionStore
 
 logger = logging.getLogger(__name__)
@@ -33,12 +35,14 @@ class EscalationHandler:
         timer: EscalationTimer | None = None,
         timeout_minutes: Callable[[], int | None] | None = None,
         service_code: str | None = None,
+        messages: SessionMessages | None = None,
     ) -> None:
         self._repository = repository
         self._bridge = bridge
         self._timer = timer
         self._timeout_minutes = timeout_minutes or (lambda: None)
         self._service_code = service_code
+        self._messages = messages
 
     async def on_escalation(self, event: EscalationEvent) -> None:
         """Открывает тикет для события или подтверждает дубликат."""
@@ -78,6 +82,7 @@ class EscalationHandler:
                 timeout_minutes=self._timeout_minutes(),
             )
             await self._schedule_timeout(event.session_id, event.escalation_id, expires_at)
+            await self._save_escalation_event(event.session_id, event.escalation_id)
             return
 
         thread_id = await self._bridge.open_ticket(event)
@@ -89,6 +94,7 @@ class EscalationHandler:
             timeout_minutes=self._timeout_minutes(),
         )
         await self._schedule_timeout(event.session_id, event.escalation_id, expires_at)
+        await self._save_escalation_event(event.session_id, event.escalation_id)
         logger.info(
             "escalation ticket created",
             extra={
@@ -97,6 +103,16 @@ class EscalationHandler:
                 "escalation_id": event.escalation_id,
                 "external_thread_id": thread_id,
             },
+        )
+
+    async def _save_escalation_event(self, session_id: str, escalation_id: int) -> None:
+        """Служебное событие «диалог переведён на оператора» в историю ``ai-runner``."""
+        if self._messages is None:
+            return
+        await self._messages.save_system(
+            session_id,
+            ESCALATION_EVENT_TEXT,
+            correlation_id=escalation_correlation_id(escalation_id),
         )
 
     async def _schedule_timeout(

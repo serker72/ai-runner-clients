@@ -16,10 +16,11 @@ from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from ai_runner_client.escalation_timeout import EscalationTimer
+from ai_runner_client.session_messages import escalation_correlation_id
 from web_chat_widget.bridges.base import OperatorBridge
 from web_chat_widget.connection_manager import ConnectionManager
 from web_chat_widget.payloads import escalation_state_payload, message_payload, notice_payload
-from web_chat_widget.ports import AgentRunner, ConfigProvider
+from web_chat_widget.ports import AgentRunner, ConfigProvider, SessionMessages
 from web_chat_widget.release import SessionReleaser
 from web_chat_widget.repository import ChatRepository, SessionSnapshot
 from web_chat_widget.widget_config import WebWidgetConfig, effective_timeout_minutes
@@ -89,6 +90,7 @@ class OperatorCallbacks:
         timer: EscalationTimer | None = None,
         timeout_minutes: Callable[[], int | None] | None = None,
         service_code: str,
+        messages: SessionMessages | None = None,
     ) -> None:
         self._repository = repository
         self._connections = connections
@@ -96,6 +98,7 @@ class OperatorCallbacks:
         self._timer = timer
         self._timeout_minutes = timeout_minutes or (lambda: None)
         self._service_code = service_code
+        self._messages = messages
 
     async def on_operator_reply(self, session_id: str, text: str) -> None:
         """Сохраняет ответ оператора, пушит его в сокеты и продлевает ожидание."""
@@ -108,6 +111,7 @@ class OperatorCallbacks:
             )
             return
         delivered = await self._connections.send(session_id, message_payload(saved))
+        await self._save_operator_reply(session_id, text)
         await self._extend_escalation(session_id)
         logger.info(
             "operator reply delivered",
@@ -122,6 +126,17 @@ class OperatorCallbacks:
         """Возвращает диалог ассистенту по инициативе оператора (``True`` — сделано сейчас)."""
         outcome = await self._releaser.release(session_id, "operator")
         return outcome.released
+
+    async def _save_operator_reply(self, session_id: str, text: str) -> None:
+        """Реплика оператора в истории диалога ``ai-runner`` (best-effort)."""
+        if self._messages is None:
+            return
+        session = await self._repository.get_session(session_id)
+        await self._messages.save_operator(
+            session_id,
+            text,
+            correlation_id=escalation_correlation_id(session.last_escalation_id if session else None),
+        )
 
     async def _extend_escalation(self, session_id: str) -> None:
         """Пересчитывает срок автовозврата после ответа оператора и переставляет таймер."""

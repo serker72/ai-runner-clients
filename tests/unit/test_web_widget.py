@@ -32,6 +32,7 @@ from starlette.websockets import WebSocketDisconnect, WebSocketState
 from ai_runner_client.escalation_release import EscalationReleaseOutcome
 from ai_runner_client.escalation_timeout import EscalationTimeoutMessage, TimeoutSessionState
 from ai_runner_client.schemas import EscalationEvent, RunResponse, SessionStatusResponse
+from ai_runner_client.session_messages import ESCALATION_EVENT_TEXT, SessionMessageRecorder, release_event_text
 from web_chat_widget.bridges import (
     NoOpBridge,
     OperatorBridge,
@@ -452,6 +453,7 @@ def make_releaser(
     ai_runner: FakeAgentRunner | None = None,
     bridge: OperatorBridge | None = None,
     connections: ConnectionManager | None = None,
+    messages: SessionMessageRecorder | None = None,
 ) -> Any:
     """Собирает реальный юзкейс освобождения сессии поверх фейков."""
     return create_release_use_case(
@@ -461,7 +463,34 @@ def make_releaser(
         bridge=bridge or FakeOperatorBridge(),
         connections=connections or ConnectionManager(),
         service_code=SERVICE_CODE,
+        messages=messages,
     )
+
+
+class FakeMessageCore:
+    """Фейк ``AiRunnerClient.save_session_message`` под реальным рекордером SDK."""
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        self.calls: list[tuple[str, str, str, str | None]] = []
+        self.error = error
+
+    async def save_session_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        correlation_id: str | None = None,
+    ) -> object:
+        if self.error is not None:
+            raise self.error
+        self.calls.append((session_id, role, content, correlation_id))
+        return object()
+
+
+def make_messages(error: Exception | None = None) -> tuple[SessionMessageRecorder, FakeMessageCore]:
+    """Пара «рекордер SDK + фейковый HTTP-клиент ядра»."""
+    core = FakeMessageCore(error=error)
+    return SessionMessageRecorder(core=core, service_code=SERVICE_CODE), core
 
 
 def make_services(
@@ -1410,6 +1439,7 @@ def make_callbacks(
     releaser: Any = None,
     timer: Any = None,
     timeout_minutes: Any = None,
+    messages: SessionMessageRecorder | None = None,
 ) -> tuple[OperatorCallbacks, FakeChatRepository, FakeAgentRunner, ConnectionManager]:
     repository = repository or FakeChatRepository()
     ai_runner = ai_runner or FakeAgentRunner()
@@ -1429,6 +1459,7 @@ def make_callbacks(
         timer=timer,
         timeout_minutes=timeout_minutes,
         service_code=SERVICE_CODE,
+        messages=messages,
     )
     return callbacks, repository, ai_runner, connections
 
@@ -1540,6 +1571,81 @@ async def test_on_operator_release_for_unknown_session_is_ignored() -> None:
 
     assert ai_runner.release_calls == ["web:unknown"]
     assert repository.messages == []
+
+
+async def test_operator_reply_is_saved_to_core_history() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    messages, core = make_messages()
+    callbacks, _, _, _ = make_callbacks(repository=repository, messages=messages)
+
+    await callbacks.on_operator_reply(SESSION_ID, "Я на связи")
+
+    assert core.calls == [(SESSION_ID, "operator", "Я на связи", "escalation:7")]
+
+
+async def test_core_message_failure_does_not_block_operator_reply() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901")
+    connections = ConnectionManager()
+    messages, core = make_messages(error=httpx.ConnectError("ai-runner is down"))
+    callbacks, _, _, _ = make_callbacks(repository=repository, connections=connections, messages=messages)
+    socket = FakeWebSocket(services=make_services(repository=repository, connections=connections))
+    await socket.accept()
+    await connections.connect(SESSION_ID, socket)  # type: ignore[arg-type]
+
+    await callbacks.on_operator_reply(SESSION_ID, "Я на связи")
+
+    assert core.calls == []
+    delivered = socket.payloads("message")
+    assert [(item["role"], item["content"]) for item in delivered] == [("operator", "Я на связи")]
+
+
+async def test_escalation_saves_system_event_to_core_history() -> None:
+    repository = FakeChatRepository()
+    repository.add_session()
+    bridge = FakeOperatorBridge(thread_ids=["901"])
+    messages, core = make_messages()
+    handler = EscalationHandler(
+        repository=repository,
+        bridge=bridge,
+        service_code=SERVICE_CODE,
+        messages=messages,
+    )
+
+    await handler.on_escalation(make_event(7))
+
+    assert core.calls == [(SESSION_ID, "system", ESCALATION_EVENT_TEXT, "escalation:7")]
+
+
+async def test_escalation_duplicate_does_not_repeat_system_event() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    bridge = FakeOperatorBridge()
+    messages, core = make_messages()
+    handler = EscalationHandler(
+        repository=repository,
+        bridge=bridge,
+        service_code=SERVICE_CODE,
+        messages=messages,
+    )
+
+    await handler.on_escalation(make_event(7))
+
+    assert core.calls == []
+
+
+async def test_operator_release_records_system_event() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    messages, core = make_messages()
+    releaser = make_releaser(repository=repository, messages=messages)
+    callbacks, _, _, _ = make_callbacks(repository=repository, releaser=releaser)
+
+    released = await callbacks.on_operator_release(SESSION_ID)
+
+    assert released is True
+    assert (SESSION_ID, "system", release_event_text("operator"), "escalation:7") in core.calls
 
 
 # --- Идемпотентность EscalationHandler -----------------------------------

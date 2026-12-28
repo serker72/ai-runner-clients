@@ -14,6 +14,7 @@ from ai_runner_client.escalation_consumer import EscalationConsumer
 from ai_runner_client.escalation_timeout import EscalationTimeoutBroker, EscalationTimeoutMessage
 from ai_runner_client.http_client import AiRunnerClient
 from ai_runner_client.logging import configure_logging
+from ai_runner_client.session_messages import SessionMessageRecorder
 from ai_runner_client.settings import secret_value
 from web_chat_widget.bridges import create_operator_bridge
 from web_chat_widget.connection_manager import ConnectionManager
@@ -48,6 +49,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         base_url=settings.ai_runner_base_url,
         api_key=settings.ai_runner_api_key,
     )
+    messages = SessionMessageRecorder(core=ai_runner, service_code=settings.service_code)
     # Поздняя привязка: консьюмер таймеров ссылается на обработчик, который сам
     # ссылается на брокер — цикл разрывается присваиванием после сборки.
     timeout_handler_ref: list[EscalationTimeoutHandler] = []
@@ -94,6 +96,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         bridge=bridge,
         connections=connections,
         service_code=settings.service_code,
+        messages=messages,
     )
     timeout_handler = EscalationTimeoutHandler(
         repository=repository,
@@ -109,6 +112,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         timer=timeout_broker,
         timeout_minutes=_timeout_minutes,
         service_code=settings.service_code,
+        messages=messages,
     )
     escalation_handler = EscalationHandler(
         repository=repository,
@@ -116,6 +120,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         timer=timeout_broker,
         timeout_minutes=_timeout_minutes,
         service_code=settings.service_code,
+        messages=messages,
     )
     escalation_consumer = EscalationConsumer(
         service_code=settings.service_code,
