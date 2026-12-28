@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import inspect
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -42,6 +43,8 @@ class EscalationReleaseOutcome:
     external_thread_id: str | None = None
     #: Сохранённый ``last_escalation_id`` — нужен для текста карточки закрытия.
     escalation_id: int | None = None
+    #: Признак того, что оператор успел ответить в этом тикете до закрытия.
+    operator_replied: bool = False
 
     @property
     def released(self) -> bool:
@@ -70,7 +73,13 @@ class CoreSessionReleaser(Protocol):
 class TicketCloser(Protocol):
     """Закрытие тикета в операторском мосте по инициативе системы."""
 
-    async def close_ticket_by_system(self, thread_id: str, reason: ReleaseReason) -> None: ...
+    async def close_ticket_by_system(
+        self,
+        thread_id: str,
+        reason: ReleaseReason,
+        *,
+        escalation_id: int | None = None,
+    ) -> None: ...
 
 
 class UserNotifier(Protocol):
@@ -93,6 +102,8 @@ class SystemEventWriter(Protocol):
 
 #: Резолвер текста уведомления по причине завершения (читает актуальный конфиг).
 NoticeResolver = Callable[[ReleaseReason], str]
+#: Резолвер уведомления при автозакрытии по таймауту (аргумент — отвечал ли оператор).
+TimeoutNoticeResolver = Callable[[bool], str]
 
 
 class EscalationReleaseUseCase:
@@ -116,6 +127,7 @@ class EscalationReleaseUseCase:
         closer: TicketCloser,
         notifier: UserNotifier,
         notice_resolver: NoticeResolver,
+        timeout_notice_resolver: TimeoutNoticeResolver | None = None,
         service_code: str | None = None,
         messages: SystemEventWriter | None = None,
     ) -> None:
@@ -124,6 +136,7 @@ class EscalationReleaseUseCase:
         self._closer = closer
         self._notifier = notifier
         self._notice_resolver = notice_resolver
+        self._timeout_notice_resolver = timeout_notice_resolver
         self._service_code = service_code
         self._messages = messages
 
@@ -150,13 +163,13 @@ class EscalationReleaseUseCase:
         if self._messages is not None:
             await self._messages.save_system(
                 session_id,
-                release_event_text(reason),
+                release_event_text(reason, operator_replied=released.operator_replied),
                 correlation_id=escalation_correlation_id(released.escalation_id),
             )
 
         if released.external_thread_id is not None:
             try:
-                await self._closer.close_ticket_by_system(released.external_thread_id, reason)
+                await self._close_ticket(released.external_thread_id, reason, released.escalation_id)
             except Exception:
                 # Тикет уже неактуален для оператора: ошибка Telegram не должна
                 # откатывать возврат диалога ассистенту.
@@ -180,7 +193,7 @@ class EscalationReleaseUseCase:
                 },
             )
 
-        await self._notifier.notify(session_id, self._notice_resolver(reason))
+        await self._notifier.notify(session_id, self._resolve_notice(reason, released.operator_replied))
         logger.info(
             "session released back to ai",
             extra={
@@ -191,6 +204,31 @@ class EscalationReleaseUseCase:
             },
         )
         return released
+
+    def _resolve_notice(self, reason: ReleaseReason, operator_replied: bool) -> str:
+        if reason == "timeout" and self._timeout_notice_resolver is not None:
+            return self._timeout_notice_resolver(operator_replied)
+        return self._notice_resolver(reason)
+
+    async def _close_ticket(
+        self,
+        thread_id: str,
+        reason: ReleaseReason,
+        escalation_id: int | None,
+    ) -> None:
+        """Вызывает closer с ``escalation_id``, сохраняя совместимость со старыми портами."""
+        method = self._closer.close_ticket_by_system
+        try:
+            parameters = dict(inspect.signature(method).parameters)
+        except (TypeError, ValueError):
+            parameters = {}
+        accepts_escalation_id = "escalation_id" in parameters or any(
+            parameter.kind is inspect.Parameter.VAR_KEYWORD for parameter in parameters.values()
+        )
+        if accepts_escalation_id:
+            await method(thread_id, reason, escalation_id=escalation_id)
+        else:
+            await method(thread_id, reason)
 
 
 __all__ = [
@@ -203,5 +241,6 @@ __all__ = [
     "ReleaseStatus",
     "SystemEventWriter",
     "TicketCloser",
+    "TimeoutNoticeResolver",
     "UserNotifier",
 ]

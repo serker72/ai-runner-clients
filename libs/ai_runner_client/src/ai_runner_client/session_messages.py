@@ -23,12 +23,17 @@ ESCALATION_EVENT_TEXT = "Диалог переведён на оператора
 RELEASE_EVENT_TEXTS: dict[str, str] = {
     "operator": "Диалог завершён оператором и возвращён ассистенту.",
     "user_cancel": "Пользователь отменил ожидание оператора.",
-    "timeout": "Автовозврат к ассистенту по таймауту ожидания оператора.",
+    "timeout": "Ожидание подключения оператора завершено по таймауту; диалог возвращён ассистенту.",
 }
 
+#: Текст system-события автозакрытия, когда оператор уже отвечал в тикете.
+TIMEOUT_AFTER_REPLY_EVENT_TEXT = "Диалог с оператором завершён по таймауту неактивности; диалог возвращён ассистенту."
 
-def release_event_text(reason: str) -> str:
+
+def release_event_text(reason: str, *, operator_replied: bool = False) -> str:
     """Текст system-события для причины завершения ожидания оператора."""
+    if reason == "timeout" and operator_replied:
+        return TIMEOUT_AFTER_REPLY_EVENT_TEXT
     return RELEASE_EVENT_TEXTS.get(reason, f"Ожидание оператора завершено ({reason}).")
 
 
@@ -112,6 +117,7 @@ class SessionMessageRecorder:
 __all__ = [
     "ESCALATION_EVENT_TEXT",
     "RELEASE_EVENT_TEXTS",
+    "TIMEOUT_AFTER_REPLY_EVENT_TEXT",
     "SessionMessageRecorder",
     "SessionMessageWriter",
     "escalation_correlation_id",
