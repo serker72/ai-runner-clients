@@ -8,6 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from ai_runner_client.escalation_timeout import EscalationTimer
 from ai_runner_client.schemas import EscalationEvent
+from ai_runner_client.session_messages import ESCALATION_EVENT_TEXT, escalation_correlation_id
 from tg_universal_bot.bot_config import TelegramBotConfig
 from tg_universal_bot.formatting import (
     format_escalation_card,
@@ -15,8 +16,8 @@ from tg_universal_bot.formatting import (
     format_release_card,
     format_topic_name,
 )
-from tg_universal_bot.ports import AgentRunner, ConfigProvider, TelegramGateway
-from tg_universal_bot.repository import SessionRepository
+from tg_universal_bot.ports import AgentRunner, ConfigProvider, SessionMessages, TelegramGateway
+from tg_universal_bot.repository import SessionRepository, SessionSnapshot
 
 if TYPE_CHECKING:
     from tg_universal_bot.release import SessionReleaser
@@ -46,6 +47,7 @@ class OperatorHandlers:
         releaser: SessionReleaser | None = None,
         timer: EscalationTimer | None = None,
         timeout_minutes: Callable[[], int | None] | None = None,
+        messages: SessionMessages | None = None,
     ) -> None:
         self._config_manager = config_manager
         self._repository = repository
@@ -55,6 +57,7 @@ class OperatorHandlers:
         self._releaser = releaser
         self._timer = timer
         self._timeout_minutes = timeout_minutes or (lambda: None)
+        self._messages = messages
 
     @property
     def config(self) -> TelegramBotConfig:
@@ -90,6 +93,7 @@ class OperatorHandlers:
                 escalation_id=event.escalation_id,
                 timeout_minutes=self._timeout_minutes(),
             )
+            await self._save_escalation_event(event.session_id, event.escalation_id)
             return
 
         thread_id = await self._resolve_topic(config, event, session.is_escalated, session.topic_id, user_name)
@@ -115,6 +119,7 @@ class OperatorHandlers:
                 escalation_id=event.escalation_id,
                 expected_expires_at=expires_at,
             )
+        await self._save_escalation_event(event.session_id, event.escalation_id)
         logger.info(
             "escalation ticket created",
             extra={
@@ -130,7 +135,34 @@ class OperatorHandlers:
         if session is None:
             logger.debug("operator message in foreign topic ignored", extra={"escalation_id": None})
             return False
+        await self._deliver_operator_reply(session, text)
+        return True
+
+    async def on_operator_ticket_reply(self, escalation_id: int, text: str) -> bool:
+        """Ответ оператора реплаем по номеру тикета (режим единого чата).
+
+        Доставляется только в активную (не закрытую) сессию, эскалированную
+        именно этим тикетом: реплай на старый закрытый тикет игнорируется.
+        """
+        session = await self._repository.get_escalated_session_by_escalation_id(escalation_id)
+        if session is None:
+            logger.info(
+                "operator reply for closed or unknown ticket ignored",
+                extra={"escalation_id": escalation_id, "service_code": self._service_code},
+            )
+            return False
+        await self._deliver_operator_reply(session, text)
+        return True
+
+    async def _deliver_operator_reply(self, session: SessionSnapshot, text: str) -> None:
         await self._gateway.send_html(session.chat_id, format_operator_message(text))
+        # Реплика оператора остаётся в истории диалога ai-runner (best-effort).
+        if self._messages is not None:
+            await self._messages.save_operator(
+                session.session_id,
+                text,
+                correlation_id=escalation_correlation_id(session.last_escalation_id),
+            )
         # Ответ оператора — признак активности: продлеваем ожидание и переставляем таймер.
         expires_at = await self._repository.touch_escalation(
             session.session_id,
@@ -142,7 +174,6 @@ class OperatorHandlers:
                 escalation_id=session.last_escalation_id,
                 expected_expires_at=expires_at,
             )
-        return True
 
     async def on_release(
         self,
@@ -181,6 +212,16 @@ class OperatorHandlers:
         if callback_query_id is not None:
             await self._gateway.answer_callback(callback_query_id, "Диалог возвращён боту")
         return True
+
+    async def _save_escalation_event(self, session_id: str, escalation_id: int) -> None:
+        """Служебное событие «диалог переведён на оператора» в историю ``ai-runner``."""
+        if self._messages is None:
+            return
+        await self._messages.save_system(
+            session_id,
+            ESCALATION_EVENT_TEXT,
+            correlation_id=escalation_correlation_id(escalation_id),
+        )
 
     async def _resolve_topic(
         self,

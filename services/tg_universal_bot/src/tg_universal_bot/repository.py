@@ -59,6 +59,8 @@ class SessionRepository(Protocol):
 
     async def get_session_by_topic_id(self, topic_id: int) -> SessionSnapshot | None: ...
 
+    async def get_escalated_session_by_escalation_id(self, escalation_id: int) -> SessionSnapshot | None: ...
+
     async def set_active_agent(
         self,
         *,
@@ -255,6 +257,20 @@ class TgSessionRepository:
     async def get_session_by_topic_id(self, topic_id: int) -> SessionSnapshot | None:
         async with self._sessions() as session:
             agent_session = await self._select_agent(session, UserAgentSession.topic_id == topic_id)
+            return await self._load_snapshot(session, agent_session)
+
+    async def get_escalated_session_by_escalation_id(self, escalation_id: int) -> SessionSnapshot | None:
+        """Активная (не закрытая) сессия, эскалированная именно этим тикетом."""
+        async with self._sessions() as session:
+            result = await session.execute(
+                select(UserAgentSession)
+                .where(
+                    UserAgentSession.last_escalation_id == escalation_id,
+                    UserAgentSession.is_escalated.is_(True),
+                )
+                .limit(1)
+            )
+            agent_session = result.scalars().first()
             return await self._load_snapshot(session, agent_session)
 
     async def get_session_by_user_id(self, user_id: int) -> SessionSnapshot | None:

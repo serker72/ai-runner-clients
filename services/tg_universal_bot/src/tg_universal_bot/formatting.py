@@ -116,9 +116,16 @@ def format_operator_message(text: str) -> str:
     return f"👩‍💼 <b>Оператор:</b> {escape_html(text)}"
 
 
-def format_user_message(text: str) -> str:
-    """Префикс сообщения пользователя, пересылаемого в группу операторов."""
-    return f"👤 <b>Пользователь:</b> {escape_html(text)}"
+def format_user_message(text: str, *, escalation_id: int | None = None) -> str:
+    """Префикс сообщения пользователя, пересылаемого в группу операторов.
+
+    При наличии активного тикета в префикс добавляется ``Тикет #<id>``, чтобы
+    оператор мог ответить реплаем на любое пересланное сообщение в режиме
+    единого чата (без Forum Topics).
+    """
+    if escalation_id is None:
+        return f"👤 <b>Пользователь:</b> {escape_html(text)}"
+    return f"👤 <b>Пользователь (Тикет #{escalation_id}):</b> {escape_html(text)}"
 
 
 def format_agent_menu_text(*, welcome_message: str, agents: Sequence[AgentOption], selected: str) -> str:

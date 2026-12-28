@@ -35,6 +35,26 @@ class AgentRunner(Protocol):
     async def release_session(self, session_id: str) -> SessionStatusResponse: ...
 
 
+class SessionMessages(Protocol):
+    """Best-effort запись ``operator``/``system`` сообщений в историю ``ai-runner``."""
+
+    async def save_operator(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        correlation_id: str | None = None,
+    ) -> bool: ...
+
+    async def save_system(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        correlation_id: str | None = None,
+    ) -> bool: ...
+
+
 class TelegramGateway(Protocol):
     """Транспорт в Telegram, отвязанный от aiogram для unit-тестов."""
 

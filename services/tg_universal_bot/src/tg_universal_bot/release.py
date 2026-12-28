@@ -21,7 +21,7 @@ from ai_runner_client.escalation_timeout import (
 )
 from tg_universal_bot.bot_config import TelegramBotConfig, effective_timeout_minutes
 from tg_universal_bot.formatting import format_system_close_notice, format_system_closed_card
-from tg_universal_bot.ports import AgentRunner, ConfigProvider, TelegramGateway
+from tg_universal_bot.ports import AgentRunner, ConfigProvider, SessionMessages, TelegramGateway
 from tg_universal_bot.repository import SessionRepository, TgSessionRepository
 
 logger = logging.getLogger(__name__)
@@ -158,6 +158,7 @@ def create_release_use_case(
     ai_runner: AgentRunner,
     gateway: TelegramGateway,
     service_code: str,
+    messages: SessionMessages | None = None,
 ) -> EscalationReleaseUseCase:
     """Собирает юзкейс освобождения сессии для бота."""
     return EscalationReleaseUseCase(
@@ -167,6 +168,7 @@ def create_release_use_case(
         notifier=BotUserNotifier(repository=repository, gateway=gateway),
         notice_resolver=make_notice_resolver(config),
         service_code=service_code,
+        messages=messages,
     )
 
 

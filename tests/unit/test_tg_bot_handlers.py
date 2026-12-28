@@ -9,10 +9,13 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+from aiogram import Bot, Dispatcher, Router
+from aiogram.types import Message, Update
 
 from ai_runner_client.escalation_release import EscalationReleaseOutcome
 from ai_runner_client.escalation_timeout import EscalationTimeoutMessage, TimeoutSessionState
 from ai_runner_client.schemas import EscalationEvent, RunResponse, SessionStatusResponse
+from ai_runner_client.session_messages import ESCALATION_EVENT_TEXT, SessionMessageRecorder, release_event_text
 from tg_universal_bot.aiogram_gateway import build_agent_keyboard
 from tg_universal_bot.bot_config import AgentOption, TelegramBotConfig
 from tg_universal_bot.formatting import (
@@ -23,6 +26,7 @@ from tg_universal_bot.formatting import (
 )
 from tg_universal_bot.handlers.operator import OperatorHandlers, release_callback_data
 from tg_universal_bot.handlers.user import UserContext, UserHandlers, build_session_id, cancel_callback_data
+from tg_universal_bot.main import build_router
 from tg_universal_bot.release import EscalationTimeoutHandler, create_release_use_case
 from tg_universal_bot.repository import SessionSnapshot, escalation_deadline
 
@@ -297,6 +301,12 @@ class FakeSessionRepository:
     async def get_session_by_topic_id(self, topic_id: int) -> SessionSnapshot | None:
         return next((row for row in self._sessions.values() if row.topic_id == topic_id), None)
 
+    async def get_escalated_session_by_escalation_id(self, escalation_id: int) -> SessionSnapshot | None:
+        return next(
+            (row for row in self._sessions.values() if row.is_escalated and row.last_escalation_id == escalation_id),
+            None,
+        )
+
     async def set_active_agent(
         self,
         *,
@@ -520,6 +530,28 @@ class BotFixture:
     config_manager: FakeConfigManager
     context: UserContext
     timer: FakeTimer
+    messages: SessionMessageRecorder
+    message_core: FakeMessageCore
+
+
+class FakeMessageCore:
+    """Фейк ``AiRunnerClient.save_session_message`` под реальным рекордером SDK."""
+
+    def __init__(self, *, error: Exception | None = None) -> None:
+        self.calls: list[tuple[str, str, str, str | None]] = []
+        self.error = error
+
+    async def save_session_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        correlation_id: str | None = None,
+    ) -> object:
+        if self.error is not None:
+            raise self.error
+        self.calls.append((session_id, role, content, correlation_id))
+        return object()
 
 
 class FakeTimer:
@@ -562,12 +594,15 @@ def make_fixture(
     gateway = FakeGateway()
     ai_runner = FakeAgentRunner(response)
     timer = FakeTimer()
+    message_core = FakeMessageCore()
+    messages = SessionMessageRecorder(core=message_core, service_code=SERVICE_CODE)
     releaser = create_release_use_case(
         config=config_manager,  # type: ignore[arg-type]
         repository=repository,  # type: ignore[arg-type]
         ai_runner=ai_runner,
         gateway=gateway,  # type: ignore[arg-type]
         service_code=SERVICE_CODE,
+        messages=messages,
     )
     user_handlers = UserHandlers(
         config_manager=config_manager,
@@ -586,6 +621,7 @@ def make_fixture(
         releaser=releaser,
         timer=timer,
         timeout_minutes=lambda: current_config.escalation_timeout_minutes,
+        messages=messages,
     )
     context = UserContext(
         user_id=USER_ID,
@@ -602,6 +638,8 @@ def make_fixture(
         config_manager=config_manager,
         context=context,
         timer=timer,
+        messages=messages,
+        message_core=message_core,
     )
 
 
@@ -760,7 +798,7 @@ async def test_escalated_message_is_forwarded_to_operator_topic() -> None:
     assert forwarded.chat_id == OPERATOR_CHAT_ID
     assert forwarded.thread_id == 555
     assert "Оператор, вы здесь?" in forwarded.text
-    assert "Пользователь:" in forwarded.text
+    assert "Пользователь (Тикет #7):" in forwarded.text
     assert "Оператор:</b>" not in forwarded.text
 
 
@@ -884,6 +922,60 @@ async def test_operator_message_is_relayed_only_for_own_topic() -> None:
 
     assert await fixture.operator_handlers.on_operator_message(999_999, "Чужой топик") is False
     assert len(fixture.gateway.html_messages) == 1
+
+
+async def test_operator_reply_and_escalation_are_saved_to_core_history() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    topic_id = fixture.gateway.cards[0].thread_id
+    assert topic_id is not None
+
+    await fixture.operator_handlers.on_operator_message(topic_id, "Я на связи")
+
+    assert fixture.message_core.calls == [
+        (SESSION_ID, "system", ESCALATION_EVENT_TEXT, "escalation:7"),
+        (SESSION_ID, "operator", "Я на связи", "escalation:7"),
+    ]
+
+
+async def test_core_message_failure_does_not_block_operator_reply() -> None:
+    fixture = make_fixture()
+    fixture.message_core.error = httpx.ConnectError("ai-runner is down")
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    topic_id = fixture.gateway.cards[0].thread_id
+    assert topic_id is not None
+
+    delivered = await fixture.operator_handlers.on_operator_message(topic_id, "Я на связи")
+
+    assert delivered is True
+    assert fixture.gateway.html_messages[-1].chat_id == CHAT_ID
+    assert "Я на связи" in fixture.gateway.html_messages[-1].text
+
+
+async def test_duplicate_escalation_does_not_repeat_system_event() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+
+    assert fixture.message_core.calls == [
+        (SESSION_ID, "system", ESCALATION_EVENT_TEXT, "escalation:7"),
+    ]
+
+
+async def test_release_by_operator_records_system_event() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+
+    released = await fixture.operator_handlers.on_release(SESSION_ID, callback_query_id="callback-1")
+
+    assert released is True
+    assert (SESSION_ID, "system", release_event_text("operator"), "escalation:7") in fixture.message_core.calls
 
 
 async def test_message_to_operator_topic_uses_forum_thread() -> None:
@@ -1696,3 +1788,210 @@ async def test_escalation_survives_agent_rename() -> None:
     # Сообщение ушло в тот же топик, а не в новый.
     assert fixture.gateway.html_messages[-1].thread_id == escalated.topic_id
     assert fixture.ai_runner.run_calls == []
+
+
+# --- Маршрутизация сообщений роутера (aiogram) ---------------------------
+
+
+def make_tg_message(
+    *,
+    chat_id: int,
+    chat_type: str,
+    text: str,
+    user_id: int = USER_ID,
+    message_id: int = 1,
+    thread_id: int | None = None,
+    reply_to_message_id: int | None = None,
+    reply_to_text: str = "Тикет #7",
+) -> Message:
+    """Реалистичный ``Message`` из Telegram Bot API (только нужные поля)."""
+    payload: dict[str, Any] = {
+        "message_id": message_id,
+        "date": int(NOW.timestamp()),
+        "chat": {"id": chat_id, "type": chat_type, "title": "Чат"}
+        if chat_type != "private"
+        else {"id": chat_id, "type": "private"},
+        "from_user": {"id": user_id, "is_bot": False, "first_name": "Иван"},
+        "text": text,
+    }
+    if thread_id is not None:
+        payload["message_thread_id"] = thread_id
+    if reply_to_message_id is not None:
+        payload["reply_to_message"] = {
+            "message_id": reply_to_message_id,
+            "date": int(NOW.timestamp()),
+            "chat": {"id": chat_id, "type": chat_type, "title": "Чат"},
+            "from_user": {"id": 1, "is_bot": True, "first_name": "bot"},
+            "text": reply_to_text,
+        }
+    return Message.model_validate(payload)
+
+
+async def dispatch_message(router: Router, message: Message) -> bool:
+    """Прогоняет сообщение через настоящий ``Dispatcher`` (фильтры + порядок роутеров)."""
+    dispatcher = Dispatcher()
+    dispatcher.include_router(router)
+    bot = Bot(token="123:TEST")
+    update = Update(
+        update_id=message.message_id,
+        message=message,
+    )
+    await dispatcher.feed_update(bot, update)
+    return True
+
+
+def make_router(fixture: BotFixture) -> Router:
+    """Роутер сервиса поверх фейков фикстуры."""
+    return build_router(
+        user_handlers=fixture.user_handlers,
+        operator_handlers=fixture.operator_handlers,
+        config_manager=fixture.config_manager,  # type: ignore[arg-type]
+    )
+
+
+async def test_operator_reply_to_ticket_in_single_chat_reaches_user() -> None:
+    """Регресс: ``use_forum_topics=False`` — реплай на карточку тикета обрабатывает операторский хендлер.
+
+    Один и тот же ``user_id``: клиент в личке (его сессия эскалирована) и оператор,
+    отвечающий реплаем на карточку в ``operator_chat_id``. Ответ должен уйти клиенту
+    и сохраниться в истории ``ai-runner`` с ролью ``operator`` — и не быть переслан
+    обратно в операторский чат как сообщение пользователя.
+    """
+    fixture = make_fixture(config=make_config(use_forum_topics=False))
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    card_message_id = fixture.gateway.cards[0].message_id
+    router = make_router(fixture)
+
+    await dispatch_message(
+        router,
+        make_tg_message(
+            chat_id=OPERATOR_CHAT_ID,
+            chat_type="supergroup",
+            text="Я на связи",
+            reply_to_message_id=card_message_id,
+        ),
+    )
+    assert fixture.gateway.html_messages[-1].chat_id == CHAT_ID
+    assert "Я на связи" in fixture.gateway.html_messages[-1].text
+    assert (SESSION_ID, "operator", "Я на связи", "escalation:7") in fixture.message_core.calls
+    # В операторский чат ничего не ушло как реплика пользователя.
+    assert [m.chat_id for m in fixture.gateway.html_messages] == [CHAT_ID]
+    assert fixture.ai_runner.run_calls == []
+
+
+async def test_operator_reply_to_forwarded_user_message_in_single_chat_reaches_user() -> None:
+    """``use_forum_topics=False`` — реплай на пересланное сообщение с ``Тикет #N`` доходит клиенту."""
+    fixture = make_fixture(config=make_config(use_forum_topics=False))
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    router = make_router(fixture)
+
+    await dispatch_message(
+        router,
+        make_tg_message(
+            chat_id=OPERATOR_CHAT_ID,
+            chat_type="supergroup",
+            text="Уже проверяю заказ",
+            reply_to_message_id=900,
+            reply_to_text="👤 Пользователь (Тикет #7): Где мой заказ?",
+        ),
+    )
+
+    assert fixture.gateway.html_messages[-1].chat_id == CHAT_ID
+    assert "Уже проверяю заказ" in fixture.gateway.html_messages[-1].text
+    assert (SESSION_ID, "operator", "Уже проверяю заказ", "escalation:7") in fixture.message_core.calls
+    assert [m.chat_id for m in fixture.gateway.html_messages] == [CHAT_ID]
+    assert fixture.ai_runner.run_calls == []
+
+
+async def test_operator_reply_to_closed_ticket_is_ignored() -> None:
+    """Реплай на старый ``Тикет #7`` при открытом ``Тикет #8`` не уходит клиенту."""
+    fixture = make_fixture(config=make_config(use_forum_topics=False))
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    await fixture.repository.release_if_escalated(SESSION_ID)
+    await fixture.operator_handlers.handle_escalation(make_event(8))
+    router = make_router(fixture)
+
+    await dispatch_message(
+        router,
+        make_tg_message(
+            chat_id=OPERATOR_CHAT_ID,
+            chat_type="supergroup",
+            text="Ответ в закрытый тикет",
+            reply_to_message_id=900,
+            reply_to_text="Тикет #7",
+        ),
+    )
+
+    assert fixture.gateway.html_messages == []
+    assert not any(call[1] == "operator" for call in fixture.message_core.calls)
+
+    # Роутер привязан к первому Dispatcher, поэтому для второго прогона собираем новый.
+    await dispatch_message(
+        make_router(fixture),
+        make_tg_message(
+            chat_id=OPERATOR_CHAT_ID,
+            chat_type="supergroup",
+            text="Ответ в активный тикет",
+            message_id=2,
+            reply_to_message_id=901,
+            reply_to_text="Тикет #8",
+        ),
+    )
+
+    assert fixture.gateway.html_messages[-1].chat_id == CHAT_ID
+    assert "Ответ в активный тикет" in fixture.gateway.html_messages[-1].text
+    assert (SESSION_ID, "operator", "Ответ в активный тикет", "escalation:8") in fixture.message_core.calls
+
+
+async def test_operator_reply_in_forum_topic_reaches_user() -> None:
+    """``use_forum_topics=True`` — реплай внутри ветки тикета обрабатывает операторский хендлер."""
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    topic_id = fixture.gateway.cards[0].thread_id
+    assert topic_id is not None
+    router = make_router(fixture)
+
+    await dispatch_message(
+        router,
+        make_tg_message(
+            chat_id=OPERATOR_CHAT_ID,
+            chat_type="supergroup",
+            text="Я на связи",
+            thread_id=topic_id,
+            reply_to_message_id=fixture.gateway.cards[0].message_id,
+        ),
+    )
+    assert fixture.gateway.html_messages[-1].chat_id == CHAT_ID
+    assert "Я на связи" in fixture.gateway.html_messages[-1].text
+    assert (SESSION_ID, "operator", "Я на связи", "escalation:7") in fixture.message_core.calls
+
+
+async def test_group_message_outside_operator_chat_is_not_routed_to_client() -> None:
+    """Сообщения из любых не-личных чатов, кроме операторского, игнорируются."""
+    fixture = make_fixture()
+    router = make_router(fixture)
+
+    await dispatch_message(
+        router,
+        make_tg_message(chat_id=-100999, chat_type="supergroup", text="Привет"),
+    )
+
+    assert fixture.ai_runner.run_calls == []
+    assert fixture.gateway.messages == []
+
+
+async def test_private_client_message_still_reaches_user_handler() -> None:
+    """Личное сообщение клиента по-прежнему обрабатывается клиентским хендлером."""
+    fixture = make_fixture()
+    router = make_router(fixture)
+
+    await dispatch_message(
+        router,
+        make_tg_message(chat_id=CHAT_ID, chat_type="private", text="Здравствуйте!"),
+    )
+
+    assert fixture.ai_runner.run_calls[-1]["prompt"] == "Здравствуйте!"

@@ -156,7 +156,13 @@ class UserHandlers:
                 refreshed = await self._repository.get_session_by_session_id(session.session_id)
                 session = refreshed or session
             if session.is_escalated:
-                await self._forward_to_operator(session.chat_id, session.topic_id, text, config)
+                await self._forward_to_operator(
+                    session.chat_id,
+                    session.topic_id,
+                    text,
+                    config,
+                    escalation_id=session.last_escalation_id,
+                )
                 return
 
         await self._gateway.send_typing(ctx.chat_id)
@@ -286,6 +292,8 @@ class UserHandlers:
         topic_id: int | None,
         text: str,
         config: TelegramBotConfig,
+        *,
+        escalation_id: int | None = None,
     ) -> None:
         if config.operator_chat_id is None or topic_id is None:
             logger.warning("escalated session has no operator topic, message dropped")
@@ -293,7 +301,7 @@ class UserHandlers:
             return
         await self._gateway.send_html(
             config.operator_chat_id,
-            format_user_message(text),
+            format_user_message(text, escalation_id=escalation_id),
             # В едином чате ``topic_id`` — id карточки, а не ``message_thread_id``.
             thread_id=topic_id if config.use_forum_topics else None,
         )

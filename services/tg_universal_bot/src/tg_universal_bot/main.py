@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import re
 
 from aiogram import Bot, Dispatcher, F, Router
+from aiogram.enums import ChatType
 from aiogram.filters import Command, CommandStart
 from aiogram.types import CallbackQuery, Message
 
@@ -15,6 +17,7 @@ from ai_runner_client.escalation_consumer import EscalationConsumer
 from ai_runner_client.escalation_timeout import EscalationTimeoutBroker, EscalationTimeoutMessage
 from ai_runner_client.http_client import AiRunnerClient
 from ai_runner_client.logging import configure_logging
+from ai_runner_client.session_messages import SessionMessageRecorder
 from ai_runner_client.settings import secret_value
 from ai_runner_client.telegram import create_telegram_bot
 from tg_universal_bot.aiogram_gateway import AiogramGateway
@@ -43,11 +46,35 @@ def _user_context(message: Message) -> UserContext | None:
     )
 
 
-def _is_operator_message(message: Message, config_manager: DynamicConfigManager[TelegramBotConfig]) -> bool:
-    config = config_manager.current_config
+TICKET_ESCALATION_RE = re.compile(r"Тикет #(\d+)")
+
+
+def extract_ticket_escalation_id(message: Message | None) -> int | None:
+    """Номер тикета ``Тикет #N`` из текста или подписи сообщения (реплай оператора)."""
+    if message is None:
+        return None
+    text = message.text or message.caption
+    if not text:
+        return None
+    match = TICKET_ESCALATION_RE.search(text)
+    return int(match.group(1)) if match is not None else None
+
+
+def is_operator_chat_message(message: Message, config: TelegramBotConfig | None) -> bool:
+    """Сообщение из операторского чата в формате, пригодном для ответа оператора.
+
+    В режиме Forum Topics тикетом считается ветка (``message_thread_id``).
+    В режиме единого чата оператор обязан ответить реплаем (``reply_to_message``)
+    на карточку тикета или пересланное сообщение пользователя с номером тикета.
+    Сообщения из любых других чатов и обычные сообщения без реплая — ``False``.
+    """
     if config is None or config.operator_chat_id is None:
         return False
-    return message.chat.id == config.operator_chat_id and message.message_thread_id is not None
+    if message.chat.id != config.operator_chat_id:
+        return False
+    if config.use_forum_topics:
+        return message.message_thread_id is not None
+    return message.reply_to_message is not None
 
 
 def build_router(
@@ -56,23 +83,36 @@ def build_router(
     operator_handlers: OperatorHandlers,
     config_manager: DynamicConfigManager[TelegramBotConfig],
 ) -> Router:
-    """Собирает aiogram Router: команды пользователя, топики операторов и inline-кнопки."""
+    """Собирает aiogram Router: сообщения операторов, личные сообщения клиентов и inline-кнопки."""
     router = Router(name="tg_universal_bot")
 
-    @router.message(CommandStart())
-    async def handle_start(message: Message) -> None:
-        if _is_operator_message(message, config_manager):
-            await _handle_topic_message(message, operator_handlers)
+    @router.message(lambda message: is_operator_chat_message(message, config_manager.current_config))
+    async def handle_operator_message(message: Message) -> None:
+        if not message.text:
             return
+        config = config_manager.current_config
+        if config is None or config.operator_chat_id is None:  # pragma: no cover - отсечено фильтром выше
+            return
+        if config.use_forum_topics:
+            topic_id = message.message_thread_id
+            if topic_id is None:  # pragma: no cover - отсечено фильтром выше
+                return
+            await operator_handlers.on_operator_message(topic_id, message.text)
+            return
+        escalation_id = extract_ticket_escalation_id(message.reply_to_message)
+        if escalation_id is None:
+            logger.debug("operator message without ticket number ignored")
+            return
+        await operator_handlers.on_operator_ticket_reply(escalation_id, message.text)
+
+    @router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
+    async def handle_start(message: Message) -> None:
         ctx = _user_context(message)
         if ctx is not None:
             await user_handlers.on_start(ctx)
 
-    @router.message(Command("switch"))
+    @router.message(Command("switch"), F.chat.type == ChatType.PRIVATE)
     async def handle_switch(message: Message) -> None:
-        if _is_operator_message(message, config_manager):
-            await _handle_topic_message(message, operator_handlers)
-            return
         ctx = _user_context(message)
         if ctx is not None:
             await user_handlers.on_switch(ctx)
@@ -123,24 +163,15 @@ def build_router(
         )
         await callback.answer("Диалог возвращён ассистенту" if released else "Ожидание оператора уже завершено")
 
-    @router.message(F.text)
+    @router.message(F.text, F.chat.type == ChatType.PRIVATE)
     async def handle_text(message: Message) -> None:
         if message.text is None:
-            return
-        if _is_operator_message(message, config_manager):
-            await _handle_topic_message(message, operator_handlers)
             return
         ctx = _user_context(message)
         if ctx is not None:
             await user_handlers.on_message(ctx, message.text)
 
     return router
-
-
-async def _handle_topic_message(message: Message, operator_handlers: OperatorHandlers) -> None:
-    if message.message_thread_id is None or not message.text:
-        return
-    await operator_handlers.on_operator_message(message.message_thread_id, message.text)
 
 
 def build_bot(settings: TgBotEnvSettings) -> Bot:
@@ -167,6 +198,7 @@ async def run() -> None:
         base_url=settings.ai_runner_base_url,
         api_key=settings.ai_runner_api_key,
     )
+    messages = SessionMessageRecorder(core=ai_runner, service_code=settings.service_code)
     # Поздняя привязка: консьюмер таймеров ссылается на обработчик, который сам
     # ссылается на брокер — цикл разрывается присваиванием после сборки.
     timeout_handler_ref: list[EscalationTimeoutHandler] = []
@@ -204,6 +236,7 @@ async def run() -> None:
         ai_runner=ai_runner,
         gateway=gateway,
         service_code=settings.service_code,
+        messages=messages,
     )
     timeout_handler = EscalationTimeoutHandler(
         repository=repository,
@@ -230,6 +263,7 @@ async def run() -> None:
         releaser=releaser,
         timer=timeout_broker,
         timeout_minutes=_timeout_minutes,
+        messages=messages,
     )
     escalation_consumer = EscalationConsumer(
         service_code=settings.service_code,
