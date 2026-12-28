@@ -48,6 +48,7 @@ class WidgetServices:
     connections: ConnectionManager
     service_code: str
     releaser: SessionReleaser
+    timer: EscalationTimer | None = None
 
     def current_config(self) -> WebWidgetConfig:
         """Актуальный конфиг; значения по умолчанию, пока ``ai-runner`` не ответил."""
@@ -191,6 +192,7 @@ async def widget_config(request: Request) -> Response:
         "allow_user_cancel_escalation": config.allow_user_cancel_escalation,
         "user_cancel_notice": config.user_cancel_notice,
         "timeout_release_notice": config.timeout_release_notice,
+        "timeout_release_notice_after_reply": config.timeout_release_notice_after_reply,
         "is_active": services.config.is_active,
     }
     response = JSONResponse(payload, headers={"Cache-Control": "no-store"})
@@ -422,6 +424,16 @@ async def _forward_to_operator(
         )
         return
     await services.bridge.forward_user_message(session.external_thread_id, text, sender_name)
+    expires_at = await services.repository.touch_activity(
+        session.session_id,
+        timeout_minutes=services.timeout_minutes(),
+    )
+    if expires_at is not None and services.timer is not None:
+        await services.timer.schedule(
+            session_id=session.session_id,
+            escalation_id=session.last_escalation_id,
+            expected_expires_at=expires_at,
+        )
 
 
 async def _run_agent(

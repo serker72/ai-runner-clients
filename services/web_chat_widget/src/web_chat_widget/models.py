@@ -49,6 +49,10 @@ class ChatSession(Base):
     escalation_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Срок автовозврата к ассистенту; None — автовозврат выключен или сессия не эскалирована.
     escalation_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Время ответа оператора в текущей эскалации (None — оператор ещё не отвечал).
+    operator_replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Время последней активности в эскалации (старт, сообщение посетителя, ответ оператора).
+    last_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

@@ -137,6 +137,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         connections=connections,
         service_code=settings.service_code,
         releaser=releaser,
+        timer=timeout_broker,
     )
 
     # Регистрация в ai-runner обязательна: без конфига сервис не знает агента и текстов.

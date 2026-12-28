@@ -111,15 +111,22 @@ SYSTEM_TOPIC_NOTICES: dict[str, str] = {
 }
 
 
-def format_system_closed_card(reason: str) -> str:
+def format_system_closed_card(reason: str, escalation_id: int | None = None) -> str:
     """Карточка тикета, закрытого системой (отмена клиентом или таймаут)."""
+    if reason == "timeout" and escalation_id is not None:
+        return (
+            f"⏱ <b>Тикет #{escalation_id} закрыт по таймауту</b>\n"
+            f"Тикет #{escalation_id} автоматически закрыт по таймауту; диалог возвращён боту."
+        )
     headline = SYSTEM_CLOSE_HEADLINES.get(reason, SYSTEM_CLOSE_HEADLINES["operator"])
     detail = SYSTEM_CLOSE_DETAILS.get(reason, SYSTEM_CLOSE_DETAILS["operator"])
     return f"{headline}\n{detail}"
 
 
-def format_system_close_notice(reason: str) -> str:
+def format_system_close_notice(reason: str, escalation_id: int | None = None) -> str:
     """Сервисное сообщение в топик операторов о закрытии обращения системой."""
+    if reason == "timeout" and escalation_id is not None:
+        return f"⏱ Тикет #{escalation_id} автоматически закрыт по таймауту; диалог возвращён боту."
     return SYSTEM_TOPIC_NOTICES.get(reason, SYSTEM_TOPIC_NOTICES["operator"])
 
 

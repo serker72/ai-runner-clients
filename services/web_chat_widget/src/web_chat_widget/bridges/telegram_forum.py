@@ -213,7 +213,13 @@ class TelegramForumBridge:
                 extra={"service_code": self._service_code, "topic_id": numeric_id},
             )
 
-    async def close_ticket_by_system(self, thread_id: str, reason: ReleaseReason) -> None:
+    async def close_ticket_by_system(
+        self,
+        thread_id: str,
+        reason: ReleaseReason,
+        *,
+        escalation_id: int | None = None,
+    ) -> None:
         """Помечает тикет закрытым по инициативе системы и убирает кнопку возврата.
 
         * единый чат (``msg:<id>``) — карточка редактируется, кнопка снимается,
@@ -253,7 +259,7 @@ class TelegramForumBridge:
                 await self._bot.edit_message_text(
                     chat_id=chat_id,
                     message_id=numeric_id,
-                    text=format_system_closed_card(reason),
+                    text=format_system_closed_card(reason, escalation_id),
                     parse_mode=ParseMode.HTML,
                     # Пустая клавиатура снимает кнопку возврата диалога.
                     reply_markup=InlineKeyboardMarkup(inline_keyboard=[]),
@@ -277,7 +283,7 @@ class TelegramForumBridge:
         try:
             await self._bot.send_message(
                 chat_id=chat_id,
-                text=format_system_close_notice(reason),
+                text=format_system_close_notice(reason, escalation_id),
                 message_thread_id=numeric_id,
                 parse_mode=ParseMode.HTML,
             )

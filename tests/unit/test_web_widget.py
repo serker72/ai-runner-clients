@@ -91,6 +91,7 @@ class FakeChatRepository:
         self.mark_calls: list[tuple[str, str | None, str | None, int]] = []
         self.release_calls: list[str] = []
         self.touch_calls: list[tuple[str, int | None]] = []
+        self.activity_calls: list[tuple[str, int | None]] = []
         self.expires_calls: list[tuple[str, datetime | None]] = []
         self._next_id = 100
 
@@ -106,6 +107,8 @@ class FakeChatRepository:
             "last_escalation_id": None,
             "escalation_activity_at": None,
             "escalation_expires_at": None,
+            "operator_replied_at": None,
+            "last_activity_at": None,
         }
         payload.update(overrides)
         snapshot = SessionSnapshot(**payload)
@@ -209,6 +212,8 @@ class FakeChatRepository:
             last_escalation_id=escalation_id if last is None or escalation_id >= last else last,
             escalation_activity_at=NOW,
             escalation_expires_at=expires_at,
+            operator_replied_at=None,
+            last_activity_at=NOW,
         )
         return expires_at
 
@@ -218,7 +223,27 @@ class FakeChatRepository:
         if row is None or not row.is_escalated:
             return None
         expires_at = escalation_deadline(NOW, timeout_minutes)
-        self._replace(session_id, escalation_activity_at=NOW, escalation_expires_at=expires_at)
+        self._replace(
+            session_id,
+            operator_replied_at=NOW,
+            last_activity_at=NOW,
+            escalation_activity_at=NOW,
+            escalation_expires_at=expires_at,
+        )
+        return expires_at
+
+    async def touch_activity(self, session_id: str, *, timeout_minutes: int | None) -> datetime | None:
+        self.activity_calls.append((session_id, timeout_minutes))
+        row = self.sessions.get(session_id)
+        if row is None or not row.is_escalated:
+            return None
+        expires_at = escalation_deadline(NOW, timeout_minutes)
+        self._replace(
+            session_id,
+            last_activity_at=NOW,
+            escalation_activity_at=NOW,
+            escalation_expires_at=expires_at,
+        )
         return expires_at
 
     async def set_escalation_expires_at(self, session_id: str, expires_at: datetime | None) -> None:
@@ -253,12 +278,15 @@ class FakeChatRepository:
             external_thread_id=None,
             escalation_activity_at=None,
             escalation_expires_at=None,
+            operator_replied_at=None,
+            last_activity_at=None,
         )
         return EscalationReleaseOutcome(
             status="released",
             session_id=session_id,
             external_thread_id=row.external_thread_id,
             escalation_id=row.last_escalation_id,
+            operator_replied=row.operator_replied_at is not None,
         )
 
     def roles(self, session_id: str = SESSION_ID) -> list[str]:
@@ -347,7 +375,13 @@ class FakeOperatorBridge:
     async def close_ticket(self, thread_id: str) -> None:
         self.closed.append(thread_id)
 
-    async def close_ticket_by_system(self, thread_id: str, reason: str) -> None:
+    async def close_ticket_by_system(
+        self,
+        thread_id: str,
+        reason: str,
+        *,
+        escalation_id: int | None = None,
+    ) -> None:
         self.system_closed.append((thread_id, reason))
 
 
@@ -1955,6 +1989,78 @@ async def test_timeout_handler_reschedules_newer_deadline() -> None:
 
     assert repository.sessions[SESSION_ID].is_escalated is True
     assert timer.scheduled == [(SESSION_ID, 7, future)]
+
+
+async def test_timeout_after_operator_reply_uses_inactivity_notice_and_system_event() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="901",
+        last_escalation_id=7,
+        escalation_activity_at=NOW - timedelta(minutes=10),
+        escalation_expires_at=NOW + timedelta(minutes=20),
+    )
+    timer = FakeTimer()
+    callbacks, repository, _, _ = make_callbacks(
+        repository=repository,
+        timer=timer,
+        timeout_minutes=lambda: 30,
+    )
+    await callbacks.on_operator_reply(SESSION_ID, "Я на связи")
+    session = repository.sessions[SESSION_ID]
+    assert session.operator_replied_at == NOW
+    assert session.last_activity_at == NOW
+
+    messages, core = make_messages()
+    bridge = FakeOperatorBridge()
+    releaser = make_releaser(
+        config=make_config(),
+        repository=repository,
+        bridge=bridge,
+        messages=messages,
+    )
+    handler = make_timeout_handler(repository=repository, releaser=releaser, timer=timer)
+    await repository.set_escalation_expires_at(SESSION_ID, NOW)
+
+    await handler.on_timeout(make_timeout_message())
+
+    session = repository.sessions[SESSION_ID]
+    assert session.is_escalated is False
+    assert session.operator_replied_at is None
+    assert session.last_activity_at is None
+    assert WebWidgetConfig().timeout_release_notice_after_reply in repository.contents()
+    assert (
+        SESSION_ID,
+        "system",
+        release_event_text("timeout", operator_replied=True),
+        "escalation:7",
+    ) in core.calls
+
+
+async def test_timeout_save_system_failure_still_releases_and_notifies() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(
+        is_escalated=True,
+        bridge_type="telegram",
+        external_thread_id="901",
+        last_escalation_id=7,
+        escalation_expires_at=NOW,
+    )
+    bridge = FakeOperatorBridge()
+    messages, _ = make_messages(error=httpx.ConnectError("ai-runner is down"))
+    releaser = make_releaser(
+        config=make_config(timeout_release_notice="Оператор не подключился"),
+        repository=repository,
+        bridge=bridge,
+        messages=messages,
+    )
+    handler = make_timeout_handler(repository=repository, releaser=releaser, timer=FakeTimer())
+
+    await handler.on_timeout(make_timeout_message())
+
+    assert repository.sessions[SESSION_ID].is_escalated is False
+    assert "Оператор не подключился" in repository.contents()
 
 
 async def test_timeout_handler_ignores_released_session() -> None:

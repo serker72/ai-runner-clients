@@ -12,6 +12,7 @@ from ai_runner_client.escalation_release import (
     EscalationReleaseUseCase,
     NoticeResolver,
     ReleaseReason,
+    TimeoutNoticeResolver,
 )
 from ai_runner_client.escalation_timeout import (
     EscalationTimeoutMessage,
@@ -66,6 +67,18 @@ def make_notice_resolver(config: ConfigProvider[WebWidgetConfig]) -> NoticeResol
     return resolve
 
 
+def make_timeout_notice_resolver(config: ConfigProvider[WebWidgetConfig]) -> TimeoutNoticeResolver:
+    """Резолвер уведомления при автозакрытии по таймауту (с учётом ответа оператора)."""
+
+    def resolve(operator_replied: bool) -> str:
+        current = config.current_config or WebWidgetConfig()
+        if operator_replied:
+            return current.timeout_release_notice_after_reply
+        return current.timeout_release_notice
+
+    return resolve
+
+
 def create_release_use_case(
     *,
     config: ConfigProvider[WebWidgetConfig],
@@ -83,6 +96,7 @@ def create_release_use_case(
         closer=bridge,
         notifier=WidgetSessionNotifier(repository=repository, connections=connections),
         notice_resolver=make_notice_resolver(config),
+        timeout_notice_resolver=make_timeout_notice_resolver(config),
         service_code=service_code,
         messages=messages,
     )
@@ -136,10 +150,9 @@ class EscalationTimeoutHandler:
         now = datetime.now(UTC)
         sessions = await self._repository.get_escalated_sessions(service_code=self._service_code)
         for session in sessions:
+            last_activity = session.last_activity_at or session.escalation_activity_at
             new_expires = (
-                None
-                if effective is None or session.escalation_activity_at is None
-                else session.escalation_activity_at + timedelta(minutes=effective)
+                None if effective is None or last_activity is None else last_activity + timedelta(minutes=effective)
             )
             if new_expires is None:
                 await self._repository.set_escalation_expires_at(session.session_id, None)
@@ -169,4 +182,5 @@ __all__ = [
     "WidgetSessionNotifier",
     "create_release_use_case",
     "make_notice_resolver",
+    "make_timeout_notice_resolver",
 ]

@@ -33,6 +33,8 @@ class SessionSnapshot:
     last_escalation_id: int | None
     escalation_activity_at: datetime | None = None
     escalation_expires_at: datetime | None = None
+    operator_replied_at: datetime | None = None
+    last_activity_at: datetime | None = None
     # Устойчивая привязка к агенту (``None`` — запись создана до Expand-фазы).
     agent_id: int | None = None
 
@@ -70,6 +72,8 @@ class ChatSessionStore(Protocol):
         timeout_minutes: int | None = None,
     ) -> datetime | None: ...
 
+    async def touch_activity(self, session_id: str, *, timeout_minutes: int | None) -> datetime | None: ...
+
 
 def to_session_snapshot(row: ChatSession) -> SessionSnapshot:
     """Преобразует ORM-строку сессии в снимок."""
@@ -84,6 +88,8 @@ def to_session_snapshot(row: ChatSession) -> SessionSnapshot:
         last_escalation_id=row.last_escalation_id,
         escalation_activity_at=row.escalation_activity_at,
         escalation_expires_at=row.escalation_expires_at,
+        operator_replied_at=row.operator_replied_at,
+        last_activity_at=row.last_activity_at,
         agent_id=row.agent_id,
     )
 
@@ -120,6 +126,7 @@ def build_release_statement(session_id: str) -> Update:
             ChatSession.session_id.label("session_id"),
             ChatSession.external_thread_id.label("external_thread_id"),
             ChatSession.last_escalation_id.label("last_escalation_id"),
+            ChatSession.operator_replied_at.label("operator_replied_at"),
         )
         .where(ChatSession.session_id == session_id, ChatSession.is_escalated.is_(True))
         .cte("released_session")
@@ -132,8 +139,14 @@ def build_release_statement(session_id: str) -> Update:
             external_thread_id=None,
             escalation_activity_at=None,
             escalation_expires_at=None,
+            operator_replied_at=None,
+            last_activity_at=None,
         )
-        .returning(snapshot.c.external_thread_id, snapshot.c.last_escalation_id)
+        .returning(
+            snapshot.c.external_thread_id,
+            snapshot.c.last_escalation_id,
+            snapshot.c.operator_replied_at,
+        )
         .execution_options(synchronize_session=False)
     )
 
@@ -275,20 +288,47 @@ class ChatRepository:
             row.external_thread_id = external_thread_id
             row.escalation_activity_at = now
             row.escalation_expires_at = expires_at
+            row.operator_replied_at = None
+            row.last_activity_at = now
             if row.last_escalation_id is None or escalation_id >= row.last_escalation_id:
                 row.last_escalation_id = escalation_id
             await session.commit()
         return expires_at
 
     async def touch_escalation(self, session_id: str, *, timeout_minutes: int | None) -> datetime | None:
-        """Продлевает ожидание после ответа оператора и возвращает новый срок автовозврата."""
+        """Фиксирует ответ оператора, продлевает ожидание и возвращает новый срок автовозврата."""
         now = datetime.now(UTC)
         expires_at = escalation_deadline(now, timeout_minutes)
         async with self._sessions() as session:
             result = await session.execute(
                 update(ChatSession)
                 .where(ChatSession.session_id == session_id, ChatSession.is_escalated.is_(True))
-                .values(escalation_activity_at=now, escalation_expires_at=expires_at)
+                .values(
+                    operator_replied_at=now,
+                    last_activity_at=now,
+                    escalation_activity_at=now,
+                    escalation_expires_at=expires_at,
+                )
+                .returning(ChatSession.session_id)
+                .execution_options(synchronize_session=False)
+            )
+            updated = result.first()
+            await session.commit()
+        return expires_at if updated is not None else None
+
+    async def touch_activity(self, session_id: str, *, timeout_minutes: int | None) -> datetime | None:
+        """Продлевает ожидание при активности посетителя (без отметки ответа оператора)."""
+        now = datetime.now(UTC)
+        expires_at = escalation_deadline(now, timeout_minutes)
+        async with self._sessions() as session:
+            result = await session.execute(
+                update(ChatSession)
+                .where(ChatSession.session_id == session_id, ChatSession.is_escalated.is_(True))
+                .values(
+                    last_activity_at=now,
+                    escalation_activity_at=now,
+                    escalation_expires_at=expires_at,
+                )
                 .returning(ChatSession.session_id)
                 .execution_options(synchronize_session=False)
             )
@@ -322,6 +362,7 @@ class ChatRepository:
             session_id=session_id,
             external_thread_id=row[0],
             escalation_id=row[1],
+            operator_replied=row[2] is not None,
         )
 
     async def add_message(self, session_id: str, *, role: MessageRole, content: str) -> MessageSnapshot:

@@ -47,5 +47,11 @@ class NoOpBridge:
     async def close_ticket(self, thread_id: str) -> None:
         """Закрывать нечего."""
 
-    async def close_ticket_by_system(self, thread_id: str, reason: ReleaseReason) -> None:
+    async def close_ticket_by_system(
+        self,
+        thread_id: str,
+        reason: ReleaseReason,
+        *,
+        escalation_id: int | None = None,
+    ) -> None:
         """Закрывать нечего: доставки тикетов нет."""

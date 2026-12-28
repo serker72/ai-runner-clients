@@ -53,7 +53,13 @@ class OperatorBridge(Protocol):
         """Закрывает тред/тикет после возврата диалога ассистенту."""
         ...
 
-    async def close_ticket_by_system(self, thread_id: str, reason: ReleaseReason) -> None:
+    async def close_ticket_by_system(
+        self,
+        thread_id: str,
+        reason: ReleaseReason,
+        *,
+        escalation_id: int | None = None,
+    ) -> None:
         """Закрывает тикет по инициативе системы (отмена клиентом или таймаут).
 
         Оператор не должен начать обрабатывать уже неактуальное обращение,
