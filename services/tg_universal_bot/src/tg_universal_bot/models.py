@@ -78,6 +78,10 @@ class UserAgentSession(Base):
     # TTL ожидания оператора: активность оператора и рассчитанный срок автовозврата.
     escalation_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     escalation_expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Время ответа оператора в текущей эскалации (None — оператор ещё не отвечал).
+    operator_replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Время последней активности в эскалации (старт, сообщение пользователя, ответ оператора).
+    last_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

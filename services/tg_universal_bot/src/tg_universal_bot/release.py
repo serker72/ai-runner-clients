@@ -12,6 +12,7 @@ from ai_runner_client.escalation_release import (
     EscalationReleaseUseCase,
     NoticeResolver,
     ReleaseReason,
+    TimeoutNoticeResolver,
 )
 from ai_runner_client.escalation_timeout import (
     EscalationTimeoutMessage,
@@ -54,7 +55,13 @@ class TelegramTicketCloser:
         self._gateway = gateway
         self._service_code = service_code
 
-    async def close_ticket_by_system(self, thread_id: str, reason: ReleaseReason) -> None:
+    async def close_ticket_by_system(
+        self,
+        thread_id: str,
+        reason: ReleaseReason,
+        *,
+        escalation_id: int | None = None,
+    ) -> None:
         """Закрывает тикет по инициативе системы (отмена пользователем или таймаут)."""
         config = self._config.current_config or TelegramBotConfig()
         chat_id = config.operator_chat_id
@@ -89,7 +96,11 @@ class TelegramTicketCloser:
                     extra={"service_code": self._service_code, "message_id": numeric_id, "reason": reason},
                 )
                 return
-            await self._gateway.close_card(chat_id, numeric_id, format_system_closed_card(reason))
+            await self._gateway.close_card(
+                chat_id,
+                numeric_id,
+                format_system_closed_card(reason, escalation_id),
+            )
             logger.info(
                 "closed ticket card by system, release button removed",
                 extra={"service_code": self._service_code, "message_id": numeric_id, "reason": reason},
@@ -98,7 +109,7 @@ class TelegramTicketCloser:
 
         await self._gateway.send_html(
             chat_id,
-            format_system_close_notice(reason),
+            format_system_close_notice(reason, escalation_id),
             thread_id=numeric_id,
         )
         await self._gateway.close_topic(chat_id, numeric_id)
@@ -151,6 +162,18 @@ def make_notice_resolver(config: ConfigProvider[TelegramBotConfig]) -> NoticeRes
     return resolve
 
 
+def make_timeout_notice_resolver(config: ConfigProvider[TelegramBotConfig]) -> TimeoutNoticeResolver:
+    """Резолвер уведомления при автозакрытии по таймауту (с учётом ответа оператора)."""
+
+    def resolve(operator_replied: bool) -> str:
+        current = config.current_config or TelegramBotConfig()
+        if operator_replied:
+            return current.timeout_release_notice_after_reply
+        return current.timeout_release_notice
+
+    return resolve
+
+
 def create_release_use_case(
     *,
     config: ConfigProvider[TelegramBotConfig],
@@ -167,6 +190,7 @@ def create_release_use_case(
         closer=TelegramTicketCloser(config=config, gateway=gateway, service_code=service_code),
         notifier=BotUserNotifier(repository=repository, gateway=gateway),
         notice_resolver=make_notice_resolver(config),
+        timeout_notice_resolver=make_timeout_notice_resolver(config),
         service_code=service_code,
         messages=messages,
     )
@@ -219,10 +243,9 @@ class EscalationTimeoutHandler:
         now = datetime.now(UTC)
         sessions = await self._repository.get_escalated_sessions(service_code=self._service_code)
         for session in sessions:
+            last_activity = session.last_activity_at or session.escalation_activity_at
             new_expires = (
-                None
-                if effective is None or session.escalation_activity_at is None
-                else session.escalation_activity_at + timedelta(minutes=effective)
+                None if effective is None or last_activity is None else last_activity + timedelta(minutes=effective)
             )
             if new_expires is None:
                 await self._repository.set_escalation_expires_at(session.session_id, None)
@@ -253,4 +276,5 @@ __all__ = [
     "TelegramTicketCloser",
     "create_release_use_case",
     "make_notice_resolver",
+    "make_timeout_notice_resolver",
 ]

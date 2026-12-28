@@ -34,6 +34,8 @@ class SessionSnapshot:
     cancel_message_id: int | None = None
     escalation_activity_at: datetime | None = None
     escalation_expires_at: datetime | None = None
+    operator_replied_at: datetime | None = None
+    last_activity_at: datetime | None = None
     # Устойчивая привязка к агенту (``None`` — запись создана до Expand-фазы).
     agent_id: int | None = None
     active_agent_id: int | None = None
@@ -97,6 +99,8 @@ class SessionRepository(Protocol):
 
     async def touch_escalation(self, session_id: str, *, timeout_minutes: int | None) -> datetime | None: ...
 
+    async def touch_activity(self, session_id: str, *, timeout_minutes: int | None) -> datetime | None: ...
+
     async def set_escalation_expires_at(self, session_id: str, expires_at: datetime | None) -> None: ...
 
     async def get_timeout_state(self, session_id: str) -> TimeoutSessionState | None: ...
@@ -134,6 +138,8 @@ def to_snapshot(user: UserSession, agent_session: UserAgentSession) -> SessionSn
         cancel_message_id=agent_session.cancel_message_id,
         escalation_activity_at=agent_session.escalation_activity_at,
         escalation_expires_at=agent_session.escalation_expires_at,
+        operator_replied_at=agent_session.operator_replied_at,
+        last_activity_at=agent_session.last_activity_at,
         agent_id=agent_session.agent_id,
         active_agent_id=user.active_agent_id,
     )
@@ -160,6 +166,7 @@ def build_release_statement(session_id: str) -> Update:
             UserAgentSession.session_id.label("session_id"),
             UserAgentSession.topic_id.label("topic_id"),
             UserAgentSession.last_escalation_id.label("last_escalation_id"),
+            UserAgentSession.operator_replied_at.label("operator_replied_at"),
         )
         .where(UserAgentSession.session_id == session_id, UserAgentSession.is_escalated.is_(True))
         .cte("released_session")
@@ -172,8 +179,10 @@ def build_release_statement(session_id: str) -> Update:
             topic_id=None,
             escalation_activity_at=None,
             escalation_expires_at=None,
+            operator_replied_at=None,
+            last_activity_at=None,
         )
-        .returning(snapshot.c.topic_id, snapshot.c.last_escalation_id)
+        .returning(snapshot.c.topic_id, snapshot.c.last_escalation_id, snapshot.c.operator_replied_at)
         .execution_options(synchronize_session=False)
     )
 
@@ -388,6 +397,8 @@ class TgSessionRepository:
             row.topic_id = topic_id
             row.escalation_activity_at = now
             row.escalation_expires_at = expires_at
+            row.operator_replied_at = None
+            row.last_activity_at = now
             if row.last_escalation_id is None or escalation_id >= row.last_escalation_id:
                 row.last_escalation_id = escalation_id
             await session.commit()
@@ -401,6 +412,8 @@ class TgSessionRepository:
             row.topic_id = None
             row.escalation_activity_at = None
             row.escalation_expires_at = None
+            row.operator_replied_at = None
+            row.last_activity_at = None
             await session.commit()
 
     async def set_cancel_message_id(self, session_id: str, message_id: int | None) -> None:
@@ -411,14 +424,39 @@ class TgSessionRepository:
             await session.commit()
 
     async def touch_escalation(self, session_id: str, *, timeout_minutes: int | None) -> datetime | None:
-        """Продлевает ожидание после ответа оператора и возвращает новый срок автовозврата."""
+        """Фиксирует ответ оператора, продлевает ожидание и возвращает новый срок автовозврата."""
         now = datetime.now(UTC)
         expires_at = escalation_deadline(now, timeout_minutes)
         async with self._sessions() as session:
             result = await session.execute(
                 update(UserAgentSession)
                 .where(UserAgentSession.session_id == session_id, UserAgentSession.is_escalated.is_(True))
-                .values(escalation_activity_at=now, escalation_expires_at=expires_at)
+                .values(
+                    operator_replied_at=now,
+                    last_activity_at=now,
+                    escalation_activity_at=now,
+                    escalation_expires_at=expires_at,
+                )
+                .returning(UserAgentSession.session_id)
+                .execution_options(synchronize_session=False)
+            )
+            updated = result.first()
+            await session.commit()
+        return expires_at if updated is not None else None
+
+    async def touch_activity(self, session_id: str, *, timeout_minutes: int | None) -> datetime | None:
+        """Продлевает ожидание при активности пользователя (без отметки ответа оператора)."""
+        now = datetime.now(UTC)
+        expires_at = escalation_deadline(now, timeout_minutes)
+        async with self._sessions() as session:
+            result = await session.execute(
+                update(UserAgentSession)
+                .where(UserAgentSession.session_id == session_id, UserAgentSession.is_escalated.is_(True))
+                .values(
+                    last_activity_at=now,
+                    escalation_activity_at=now,
+                    escalation_expires_at=expires_at,
+                )
                 .returning(UserAgentSession.session_id)
                 .execution_options(synchronize_session=False)
             )
@@ -482,6 +520,7 @@ class TgSessionRepository:
             session_id=session_id,
             external_thread_id=str(topic_id) if topic_id is not None else None,
             escalation_id=row[1],
+            operator_replied=row[2] is not None,
         )
 
     @staticmethod

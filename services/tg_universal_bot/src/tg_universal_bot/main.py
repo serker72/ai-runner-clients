@@ -253,6 +253,8 @@ async def run() -> None:
         gateway=gateway,
         service_code=settings.service_code,
         releaser=releaser,
+        timer=timeout_broker,
+        timeout_minutes=_timeout_minutes,
     )
     operator_handlers = OperatorHandlers(
         config_manager=config_manager,

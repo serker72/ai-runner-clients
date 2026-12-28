@@ -11,6 +11,7 @@ from typing import TYPE_CHECKING, Any
 import httpx
 
 from ai_runner_client.escalation_release import ReleaseReason
+from ai_runner_client.escalation_timeout import EscalationTimer
 from tg_universal_bot.bot_config import (
     AgentOption,
     TelegramBotConfig,
@@ -58,6 +59,8 @@ class UserHandlers:
         service_code: str,
         releaser: SessionReleaser | None = None,
         clock: Callable[[], datetime] | None = None,
+        timer: EscalationTimer | None = None,
+        timeout_minutes: Callable[[], int | None] | None = None,
     ) -> None:
         self._config_manager = config_manager
         self._repository = repository
@@ -66,6 +69,8 @@ class UserHandlers:
         self._service_code = service_code
         self._releaser = releaser
         self._clock = clock or (lambda: datetime.now(UTC))
+        self._timer = timer
+        self._timeout_minutes = timeout_minutes or (lambda: None)
 
     @property
     def config(self) -> TelegramBotConfig:
@@ -162,6 +167,7 @@ class UserHandlers:
                     text,
                     config,
                     escalation_id=session.last_escalation_id,
+                    session_id=session.session_id,
                 )
                 return
 
@@ -294,6 +300,7 @@ class UserHandlers:
         config: TelegramBotConfig,
         *,
         escalation_id: int | None = None,
+        session_id: str | None = None,
     ) -> None:
         if config.operator_chat_id is None or topic_id is None:
             logger.warning("escalated session has no operator topic, message dropped")
@@ -305,6 +312,17 @@ class UserHandlers:
             # В едином чате ``topic_id`` — id карточки, а не ``message_thread_id``.
             thread_id=topic_id if config.use_forum_topics else None,
         )
+        if session_id is not None:
+            expires_at = await self._repository.touch_activity(
+                session_id,
+                timeout_minutes=self._timeout_minutes(),
+            )
+            if expires_at is not None and self._timer is not None:
+                await self._timer.schedule(
+                    session_id=session_id,
+                    escalation_id=escalation_id,
+                    expected_expires_at=expires_at,
+                )
 
     async def _send_agent_choice(self, ctx: UserContext, selected: str) -> None:
         config = self.config

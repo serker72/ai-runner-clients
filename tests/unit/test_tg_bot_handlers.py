@@ -229,6 +229,7 @@ class FakeSessionRepository:
         self.mark_calls: list[tuple[str, int | None, int]] = []
         self.release_calls: list[str] = []
         self.touch_calls: list[tuple[str, int | None]] = []
+        self.activity_calls: list[tuple[str, int | None]] = []
         self.expires_calls: list[tuple[str, datetime | None]] = []
         self.ensure_calls: list[tuple[str, int]] = []
 
@@ -438,6 +439,8 @@ class FakeSessionRepository:
             last_escalation_id=escalation_id if last is None or escalation_id >= last else last,
             escalation_activity_at=now,
             escalation_expires_at=expires_at,
+            operator_replied_at=None,
+            last_activity_at=now,
         )
         return expires_at
 
@@ -448,6 +451,8 @@ class FakeSessionRepository:
             topic_id=None,
             escalation_activity_at=None,
             escalation_expires_at=None,
+            operator_replied_at=None,
+            last_activity_at=None,
         )
 
     async def touch_escalation(self, session_id: str, *, timeout_minutes: int | None) -> datetime | None:
@@ -457,7 +462,28 @@ class FakeSessionRepository:
             return None
         now = datetime.now(UTC)
         expires_at = escalation_deadline(now, timeout_minutes)
-        self._update(session_id, escalation_activity_at=now, escalation_expires_at=expires_at)
+        self._update(
+            session_id,
+            operator_replied_at=now,
+            last_activity_at=now,
+            escalation_activity_at=now,
+            escalation_expires_at=expires_at,
+        )
+        return expires_at
+
+    async def touch_activity(self, session_id: str, *, timeout_minutes: int | None) -> datetime | None:
+        self.activity_calls.append((session_id, timeout_minutes))
+        row = self.get_session_by_session_id_sync(session_id)
+        if row is None or not row.is_escalated:
+            return None
+        now = datetime.now(UTC)
+        expires_at = escalation_deadline(now, timeout_minutes)
+        self._update(
+            session_id,
+            last_activity_at=now,
+            escalation_activity_at=now,
+            escalation_expires_at=expires_at,
+        )
         return expires_at
 
     async def set_escalation_expires_at(self, session_id: str, expires_at: datetime | None) -> None:
@@ -492,20 +518,23 @@ class FakeSessionRepository:
             topic_id=None,
             escalation_activity_at=None,
             escalation_expires_at=None,
+            operator_replied_at=None,
+            last_activity_at=None,
         )
         return EscalationReleaseOutcome(
             status="released",
             session_id=session_id,
             external_thread_id=str(row.topic_id) if row.topic_id is not None else None,
             escalation_id=row.last_escalation_id,
+            operator_replied=row.operator_replied_at is not None,
         )
 
     def get_session_by_session_id_sync(self, session_id: str) -> SessionSnapshot | None:
         return self._sessions.get(session_id)
 
     def force_activity_at(self, session_id: str, value: datetime | None) -> None:
-        """Тестовая правка точки отсчёта TTL (в продакшене её меняет только ответ оператора)."""
-        self._update(session_id, escalation_activity_at=value)
+        """Тестовая правка точки отсчёта TTL."""
+        self._update(session_id, escalation_activity_at=value, last_activity_at=value)
 
     def _find(self, session_id: str) -> SessionSnapshot:
         row = self._sessions.get(session_id)
@@ -611,6 +640,8 @@ def make_fixture(
         gateway=gateway,  # type: ignore[arg-type]
         service_code=SERVICE_CODE,
         releaser=releaser,
+        timer=timer,
+        timeout_minutes=lambda: current_config.escalation_timeout_minutes,
     )
     operator_handlers = OperatorHandlers(
         config_manager=config_manager,
@@ -676,6 +707,7 @@ def make_timeout_handler(fixture: BotFixture) -> EscalationTimeoutHandler:
         ai_runner=fixture.ai_runner,
         gateway=fixture.gateway,  # type: ignore[arg-type]
         service_code=SERVICE_CODE,
+        messages=fixture.messages,
     )
     return EscalationTimeoutHandler(
         repository=fixture.repository,  # type: ignore[arg-type]
@@ -1109,7 +1141,9 @@ async def test_expired_escalation_is_released_on_incoming_message() -> None:
     assert [call["prompt"] for call in fixture.ai_runner.run_calls] == ["Ау?"]
     # В топик операторов ушло сервисное сообщение о закрытии, пользователю — уведомление
     # и ответ агента (HTML).
-    assert "⏱ Обращение закрыто по таймауту неактивности" in [message.text for message in fixture.gateway.html_messages]
+    assert "⏱ Тикет #7 автоматически закрыт по таймауту; диалог возвращён боту." in [
+        message.text for message in fixture.gateway.html_messages
+    ]
     assert fixture.gateway.messages[0].text == (
         "Оператор сейчас не смог подключиться. Виртуальный ассистент снова на связи — "
         "Вы можете продолжить диалог здесь."
@@ -1172,6 +1206,102 @@ async def test_timeout_handler_releases_session_and_closes_topic() -> None:
     assert session is not None
     assert session.is_escalated is False
     assert fixture.gateway.closed_topics == [(OPERATOR_CHAT_ID, topic_id)]
+    assert fixture.gateway.messages[-1].text == (
+        "Оператор сейчас не смог подключиться. Виртуальный ассистент снова на связи — "
+        "Вы можете продолжить диалог здесь."
+    )
+
+
+async def test_timeout_without_operator_reply_records_system_event_and_clears_fields() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    await fixture.repository.set_escalation_expires_at(SESSION_ID, datetime.now(UTC) - timedelta(minutes=1))
+
+    await make_timeout_handler(fixture).on_timeout(make_timeout_message())
+
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.is_escalated is False
+    assert session.operator_replied_at is None
+    assert session.last_activity_at is None
+    assert fixture.gateway.messages[-1].text == (
+        "Оператор сейчас не смог подключиться. Виртуальный ассистент снова на связи — "
+        "Вы можете продолжить диалог здесь."
+    )
+    assert (
+        SESSION_ID,
+        "system",
+        release_event_text("timeout", operator_replied=False),
+        "escalation:7",
+    ) in fixture.message_core.calls
+
+
+async def test_operator_reply_updates_activity_and_timeout_uses_after_reply_notice() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    topic_id = fixture.gateway.cards[0].thread_id
+    assert topic_id is not None
+
+    assert await fixture.operator_handlers.on_operator_message(topic_id, "Я на связи") is True
+
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.operator_replied_at is not None
+    assert session.last_activity_at is not None
+    assert session.escalation_expires_at == session.last_activity_at + timedelta(minutes=30)
+    fixture.gateway.messages.clear()
+
+    await fixture.repository.set_escalation_expires_at(SESSION_ID, datetime.now(UTC) - timedelta(minutes=1))
+    await make_timeout_handler(fixture).on_timeout(make_timeout_message())
+
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.is_escalated is False
+    assert session.operator_replied_at is None
+    assert session.last_activity_at is None
+    assert fixture.gateway.messages[-1].text == (
+        "Диалог с оператором завершён из-за неактивности. Виртуальный ассистент снова на связи — "
+        "Вы можете продолжить диалог здесь."
+    )
+    assert (
+        SESSION_ID,
+        "system",
+        release_event_text("timeout", operator_replied=True),
+        "escalation:7",
+    ) in fixture.message_core.calls
+
+
+async def test_user_message_forwarded_to_operator_updates_last_activity() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    fixture.timer.scheduled.clear()
+
+    await fixture.user_handlers.on_message(fixture.context, "Оператор, вы здесь?")
+
+    assert fixture.repository.activity_calls == [(SESSION_ID, 30)]
+    assert len(fixture.timer.scheduled) == 1
+    assert fixture.timer.scheduled[0][:2] == (SESSION_ID, 7)
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.last_activity_at is not None
+    assert session.operator_replied_at is None
+
+
+async def test_timeout_save_system_failure_still_releases_and_notifies() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    fixture.message_core.error = httpx.ConnectError("ai-runner is down")
+    await fixture.repository.set_escalation_expires_at(SESSION_ID, datetime.now(UTC) - timedelta(minutes=1))
+
+    await make_timeout_handler(fixture).on_timeout(make_timeout_message())
+
+    session = await fixture.repository.get_session_by_session_id(SESSION_ID)
+    assert session is not None
+    assert session.is_escalated is False
     assert fixture.gateway.messages[-1].text == (
         "Оператор сейчас не смог подключиться. Виртуальный ассистент снова на связи — "
         "Вы можете продолжить диалог здесь."
@@ -1290,7 +1420,9 @@ async def test_single_chat_ticket_card_closed_on_timeout() -> None:
 
     await make_timeout_handler(fixture).on_timeout(make_timeout_message())
 
-    assert fixture.gateway.closed_cards == [(OPERATOR_CHAT_ID, card.message_id, format_system_closed_card("timeout"))]
+    assert fixture.gateway.closed_cards == [
+        (OPERATOR_CHAT_ID, card.message_id, format_system_closed_card("timeout", 7))
+    ]
     assert fixture.gateway.closed_topics == []
 
 
