@@ -7,9 +7,11 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 from typing import Any
 
-from ai_runner_client.scenario_engine import ScenarioState
+import httpx
+
+from ai_runner_client.scenario_engine import EscalateAction, ScenarioState
 from ai_runner_client.scenarios import AgentScenarioDefinition, CachedAgentScenario
-from ai_runner_client.schemas import RunResponse, SessionStatusResponse
+from ai_runner_client.schemas import EscalateSessionResponse, RunResponse, SessionStatusResponse
 from tg_universal_bot.bot_config import AgentOption, TelegramBotConfig
 from tg_universal_bot.handlers.user import UserContext, UserHandlers
 from tg_universal_bot.ports import InlineButtonSpec, ReplyButtonSpec
@@ -102,6 +104,8 @@ class FakeGateway:
         self.answers: list[tuple[str, str | None]] = []
         self.typing: list[int] = []
         self.cancel_choices: list[tuple[int, str, str]] = []
+        self.topics: list[tuple[int, str]] = []
+        self.cards: list[dict[str, Any]] = []
         self._next_id = 100
 
     async def send_text(self, chat_id: int, text: str, *, thread_id: int | None = None) -> int:
@@ -171,6 +175,7 @@ class FakeGateway:
         return None
 
     async def create_topic(self, chat_id: int, name: str) -> int | None:
+        self.topics.append((chat_id, name))
         return 1
 
     async def send_card(
@@ -182,6 +187,15 @@ class FakeGateway:
         callback_text: str,
         callback_data: str,
     ) -> int:
+        self.cards.append(
+            {
+                "chat_id": chat_id,
+                "text": text,
+                "thread_id": thread_id,
+                "callback_text": callback_text,
+                "callback_data": callback_data,
+            }
+        )
         self._next_id += 1
         return self._next_id
 
@@ -202,6 +216,9 @@ class FakeAgentRunner:
     def __init__(self, *, escalated: bool = False) -> None:
         self.run_calls: list[dict[str, Any]] = []
         self.release_calls: list[str] = []
+        self.escalate_calls: list[dict[str, Any]] = []
+        self.raise_on_escalate: httpx.HTTPError | None = None
+        self.escalate_response: EscalateSessionResponse | None = None
         self.escalated = escalated
 
     async def run_agent(
@@ -230,6 +247,39 @@ class FakeAgentRunner:
         self.release_calls.append(session_id)
         return SessionStatusResponse(session_id=session_id, status="released")
 
+    async def escalate_session(
+        self,
+        session_id: str,
+        *,
+        agent_id: int,
+        reason: str,
+        urgency: str = "normal",
+        summary: str = "",
+    ) -> EscalateSessionResponse:
+        if self.raise_on_escalate is not None:
+            raise self.raise_on_escalate
+        self.escalate_calls.append(
+            {
+                "session_id": session_id,
+                "agent_id": agent_id,
+                "reason": reason,
+                "urgency": urgency,
+                "summary": summary,
+            }
+        )
+        if self.escalate_response is not None:
+            return self.escalate_response
+        return EscalateSessionResponse(
+            escalation_id=77,
+            session_id=session_id,
+            agent_id=agent_id,
+            status="ESCALATED",
+            reason=reason,
+            urgency=urgency,
+            summary=summary,
+            created_at=NOW,
+        )
+
 
 class FakeSessionRepository:
     """In-memory реализация ``SessionRepository`` для сценарных тестов."""
@@ -239,6 +289,7 @@ class FakeSessionRepository:
         self._user_active: dict[int, str] = {}
         self.scenario_calls: list[tuple[str, ScenarioState | None]] = []
         self.escalated_calls: list[tuple[str, bool]] = []
+        self.mark_calls: list[tuple[str, int | None, int]] = []
 
     def seed(self, snapshot: SessionSnapshot) -> None:
         self.sessions[snapshot.session_id] = snapshot
@@ -366,6 +417,14 @@ class FakeSessionRepository:
         escalation_id: int,
         timeout_minutes: int | None = None,
     ) -> datetime | None:
+        self.mark_calls.append((session_id, topic_id, escalation_id))
+        row = self.sessions[session_id]
+        self.sessions[session_id] = replace(
+            row,
+            is_escalated=True,
+            topic_id=topic_id,
+            last_escalation_id=escalation_id,
+        )
         return None
 
     async def clear_escalation(self, session_id: str) -> None:
@@ -643,7 +702,7 @@ class TestMessageRouting:
         assert len(runner.run_calls) == 1
         assert runner.run_calls[0]["prompt"] == "Вопрос ассистенту"
 
-    async def test_escalate_action_calls_runner_fallback(self) -> None:
+    async def test_escalate_action_calls_escalate_session_and_creates_ticket(self) -> None:
         definition = {
             "version": 1,
             "entry": "root",
@@ -663,14 +722,150 @@ class TestMessageRouting:
                 }
             },
         }
-        runner = FakeAgentRunner(escalated=True)
+        handlers, gateway, repository, runner, _ = build_handlers(scenario=definition)
+        await handlers.on_start(CTX)
+        await handlers.on_scenario_button(CTX, step_seq=1, button_index=0, callback_query_id="cq1")
+
+        assert runner.run_calls == []
+        assert runner.escalate_calls == [
+            {
+                "session_id": SESSION_ID,
+                "agent_id": AGENT_ID,
+                "reason": "Нужна помощь",
+                "urgency": "high",
+                "summary": "",
+            }
+        ]
+        session = repository.sessions[SESSION_ID]
+        assert session.scenario_state is None
+        assert session.is_escalated is True
+        assert session.last_escalation_id == 77
+        assert len(gateway.cards) == 1
+        card = gateway.cards[0]
+        assert card["chat_id"] == -1001234567890
+        assert "#77" in card["text"]
+        assert "Нужна помощь" in card["text"]
+        assert "high" in card["text"]
+        assert len(gateway.topics) == 1
+
+    async def test_escalate_action_passes_summary_and_removes_reply_keyboard(self) -> None:
+        definition = {
+            "version": 1,
+            "entry": "root",
+            "nodes": {
+                "root": {
+                    "type": "menu",
+                    "text": "Меню",
+                    "channels": {"telegram": {"layout": "reply"}},
+                    "buttons": [{"id": "book", "text": "Записаться", "next": "ask_phone"}],
+                },
+                "ask_phone": {
+                    "type": "input",
+                    "text": "Введите телефон",
+                    "input_type": "phone",
+                    "save_as": "client_phone",
+                    "next": "confirm",
+                    "channels": {"telegram": {"offer_contact_button": True}},
+                },
+                "confirm": {
+                    "type": "message",
+                    "text": "Готово",
+                    "action": "escalate",
+                    "reason": "Клиент {client_phone} просит оператора",
+                    "urgency": "critical",
+                },
+            },
+        }
+        handlers, gateway, repository, runner, _ = build_handlers(scenario=definition)
+        await handlers.on_start(CTX)
+        await handlers.on_scenario_button(CTX, step_seq=1, button_index=0, callback_query_id="cq1")
+        await handlers.on_message(CTX, "[Контакт]", contact_phone="+79991234567")
+
+        assert runner.run_calls == []
+        assert runner.escalate_calls == [
+            {
+                "session_id": SESSION_ID,
+                "agent_id": AGENT_ID,
+                "reason": "Клиент +79991234567 просит оператора",
+                "urgency": "critical",
+                "summary": "client_phone: +79991234567",
+            }
+        ]
+        assert repository.sessions[SESSION_ID].is_escalated is True
+        assert any(call.remove_reply_keyboard for call in gateway.keyboards)
+
+    async def test_escalate_already_escalated_same_id_does_not_duplicate_ticket(self) -> None:
+        handlers, gateway, repository, runner, _ = build_handlers(scenario=menu_scenario())
+        state = ScenarioState(agent_id=AGENT_ID, scenario_hash="hash-1", current_node_id="root")
+        session = SessionSnapshot(
+            user_id=USER_ID,
+            chat_id=CHAT_ID,
+            service_code=SERVICE_CODE,
+            active_agent="Dental Support",
+            session_id=SESSION_ID,
+            is_escalated=True,
+            topic_id=555,
+            last_escalation_id=77,
+            agent_id=AGENT_ID,
+            active_agent_id=AGENT_ID,
+            scenario_state=state,
+        )
+        repository.seed(session)
+        runner.escalate_response = EscalateSessionResponse(
+            escalation_id=77,
+            session_id=SESSION_ID,
+            agent_id=AGENT_ID,
+            status="ESCALATED",
+            reason="Нужна помощь",
+            urgency="high",
+            summary="",
+            created_at=NOW,
+            already_escalated=True,
+        )
+        action = EscalateAction(reason="Нужна помощь", urgency="high")
+        config = TelegramBotConfig(
+            default_agent="Dental Support",
+            default_agent_id=AGENT_ID,
+            operator_chat_id=-1001234567890,
+        )
+
+        await handlers._escalate_from_scenario(CTX, session, action, config)
+
+        assert gateway.cards == []
+        assert gateway.topics == []
+        assert repository.sessions[SESSION_ID].scenario_state is None
+        assert repository.sessions[SESSION_ID].is_escalated is True
+        assert repository.sessions[SESSION_ID].last_escalation_id == 77
+
+    async def test_escalate_session_error_does_not_mark_escalated(self) -> None:
+        definition = {
+            "version": 1,
+            "entry": "root",
+            "nodes": {
+                "root": {
+                    "type": "menu",
+                    "text": "Меню",
+                    "buttons": [
+                        {
+                            "id": "op",
+                            "text": "Оператор",
+                            "action": "escalate",
+                            "reason": "Нужна помощь",
+                            "urgency": "high",
+                        }
+                    ],
+                }
+            },
+        }
+        runner = FakeAgentRunner()
+        runner.raise_on_escalate = httpx.ConnectError("ai-runner is down")
         handlers, gateway, repository, runner, _ = build_handlers(scenario=definition, runner=runner)
         await handlers.on_start(CTX)
         await handlers.on_scenario_button(CTX, step_seq=1, button_index=0, callback_query_id="cq1")
+
+        assert runner.run_calls == []
+        assert runner.escalate_calls == []
+        assert repository.sessions[SESSION_ID].is_escalated is False
         assert repository.sessions[SESSION_ID].scenario_state is None
-        assert len(runner.run_calls) == 1
-        prompt = runner.run_calls[0]["prompt"]
-        assert "Нужна помощь" in prompt
-        assert "high" in prompt
-        assert repository.escalated_calls == [(SESSION_ID, True)]
-        assert len(gateway.cancel_choices) == 1
+        assert gateway.cards == []
+        assert gateway.texts[-1][1] == TelegramBotConfig().error_fallback_message

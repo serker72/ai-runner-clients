@@ -101,6 +101,18 @@ class TelegramScenarioRenderer:
         """``True``, если у чата сейчас показана reply-клавиатура."""
         return chat_id in self._reply_keyboard_chats
 
+    async def clear_reply_keyboard(self, chat_id: int, *, text: str) -> bool:
+        """Снимает активную reply-клавиатуру, отправляя ``text`` с ``ReplyKeyboardRemove``."""
+        if chat_id not in self._reply_keyboard_chats:
+            return False
+        await self._gateway.send_html_with_keyboard(
+            chat_id,
+            escape_html(text),
+            remove_reply_keyboard=True,
+        )
+        self._reply_keyboard_chats.discard(chat_id)
+        return True
+
     async def render(self, chat_id: int, result: ScenarioStepResult) -> None:
         """Отправляет все шаги результата движка в чат."""
         steps = result.steps

@@ -16,20 +16,28 @@ from ai_runner_client.scenario_engine import (
     EscalateAction,
     ScenarioEngine,
     ScenarioStepResult,
-    build_escalation_prompt,
     filter_menu_buttons,
+    format_escalation_summary,
     substitute_variables,
 )
 from ai_runner_client.scenarios import CachedAgentScenario, InputNode, MenuNode
-from ai_runner_client.session_messages import escalation_correlation_id
+from ai_runner_client.schemas import EscalationEvent
+from ai_runner_client.session_messages import ESCALATION_EVENT_TEXT, escalation_correlation_id
 from tg_universal_bot.bot_config import (
     AgentOption,
     TelegramBotConfig,
     resolve_agent_id,
     resolve_agent_name_by_id,
 )
-from tg_universal_bot.formatting import format_agent_menu_text, format_assistant_message, format_user_message
+from tg_universal_bot.formatting import (
+    format_agent_menu_text,
+    format_assistant_message,
+    format_escalation_card,
+    format_topic_name,
+    format_user_message,
+)
 from tg_universal_bot.handlers._common import send_html_with_fallback
+from tg_universal_bot.handlers.operator import RELEASE_BUTTON_TEXT, release_callback_data
 from tg_universal_bot.ports import (
     AgentRunner,
     ConfigProvider,
@@ -532,11 +540,13 @@ class UserHandlers:
     ) -> None:
         """Инициация эскалации из терминального действия сценария.
 
-        В ``ai-runner`` пока нет отдельного HTTP-эндпоинта создания эскалации
-        от клиента, поэтому причина/срочность/собранные поля передаются в
-        штатный запуск агента, а перевод сессии в ``ESCALATED`` выполняется
-        штатной веткой ``RunResponse.escalated`` + ``EscalationEvent``.
+        Эскалация создаётся прямым вызовом ``POST /api/v1/sessions/{session_id}/escalate``;
+        ``run_agent`` при этом не используется. При успехе тикет сразу открывается
+        в операторском чате (повторный ``EscalationEvent`` из RabbitMQ будет
+        отброшен по ``last_escalation_id``).
         """
+        if session.scenario_state is not None:
+            await self._repository.set_scenario_state(session.session_id, None)
         if session.agent_id is None:
             logger.error(
                 "agent_id is not configured for scenario escalation",
@@ -544,17 +554,18 @@ class UserHandlers:
             )
             await self._gateway.send_text(ctx.chat_id, config.error_fallback_message)
             return
-        prompt = build_escalation_prompt(action)
+        summary = format_escalation_summary(action)
         try:
-            response = await self._ai_runner.run_agent(
-                session.agent_id,
-                prompt,
+            response = await self._ai_runner.escalate_session(
                 session.session_id,
-                self._client_context(ctx),
+                agent_id=session.agent_id,
+                reason=action.reason,
+                urgency=action.urgency,
+                summary=summary,
             )
         except httpx.HTTPError:
             logger.exception(
-                "ai-runner scenario escalation run failed",
+                "ai-runner scenario escalation failed",
                 extra={
                     "session_id": session.session_id,
                     "agent": session.active_agent,
@@ -563,34 +574,138 @@ class UserHandlers:
             )
             await self._gateway.send_text(ctx.chat_id, config.error_fallback_message)
             return
-        if response.output:
-            for part in format_assistant_message(
-                output=response.output,
-                agent_name=session.active_agent if config.mode == "multi" else None,
-            ):
-                await self._gateway.send_html(ctx.chat_id, part)
-        if response.escalated:
-            await self._repository.set_escalated(session.session_id, is_escalated=True)
+
+        if response.already_escalated and session.is_escalated and session.last_escalation_id == response.escalation_id:
             logger.info(
-                "session escalated by scenario",
+                "duplicate scenario escalation ignored",
                 extra={
                     "session_id": session.session_id,
-                    "agent": response.agent,
+                    "agent": session.active_agent,
+                    "agent_id": session.agent_id,
+                    "escalation_id": response.escalation_id,
                     "service_code": self._service_code,
                 },
             )
-            await self._send_escalation_notice(ctx.chat_id, session.session_id, config)
+            await self._send_escalation_notice(
+                ctx.chat_id,
+                session.session_id,
+                config,
+                remove_reply_keyboard=self._scenario_renderer.has_reply_keyboard(ctx.chat_id),
+            )
             return
-        # TODO(ai-runners): заменить на POST /api/v1/sessions/{session_id}/escalate,
-        # когда ядро предоставит HTTP-метод создания эскалации от клиента.
-        logger.warning(
-            "scenario escalation fallback did not escalate session in ai-runner",
-            extra={"session_id": session.session_id, "service_code": self._service_code},
-        )
-        await self._gateway.send_text(ctx.chat_id, config.error_fallback_message)
 
-    async def _send_escalation_notice(self, chat_id: int, session_id: str, config: TelegramBotConfig) -> None:
+        event = EscalationEvent(
+            escalation_id=response.escalation_id,
+            session_id=session.session_id,
+            service_code=self._service_code,
+            agent_name=session.active_agent,
+            urgency=response.urgency,
+            reason=response.reason,
+            summary=response.summary or None,
+            client_context=self._client_context(ctx),
+            escalated_at=response.created_at,
+        )
+        await self._open_escalation_ticket(ctx, session, event, config)
+        logger.info(
+            "session escalated by scenario",
+            extra={
+                "session_id": session.session_id,
+                "agent": session.active_agent,
+                "agent_id": session.agent_id,
+                "escalation_id": response.escalation_id,
+                "service_code": self._service_code,
+            },
+        )
+        await self._send_escalation_notice(
+            ctx.chat_id,
+            session.session_id,
+            config,
+            remove_reply_keyboard=self._scenario_renderer.has_reply_keyboard(ctx.chat_id),
+        )
+
+    async def _open_escalation_ticket(
+        self,
+        ctx: UserContext,
+        session: SessionSnapshot,
+        event: EscalationEvent,
+        config: TelegramBotConfig,
+    ) -> None:
+        """Открывает тикет в операторском чате/топике и фиксирует эскалацию в БД."""
+        if config.operator_chat_id is None:
+            logger.warning(
+                "operator_chat_id is not configured, ticket is not delivered",
+                extra={"session_id": session.session_id, "escalation_id": event.escalation_id},
+            )
+            expires_at = await self._repository.mark_escalated(
+                session.session_id,
+                topic_id=None,
+                escalation_id=event.escalation_id,
+                timeout_minutes=self._timeout_minutes(),
+            )
+            await self._schedule_escalation_timeout(session.session_id, event.escalation_id, expires_at)
+            await self._save_escalation_event(session.session_id, event.escalation_id)
+            return
+        user_name = ctx.full_name.strip() or (f"@{ctx.username}" if ctx.username else f"user {session.session_id}")
+        thread_id: int | None = None
+        if config.use_forum_topics:
+            if session.is_escalated and session.topic_id is not None:
+                thread_id = session.topic_id
+            else:
+                thread_id = await self._gateway.create_topic(
+                    config.operator_chat_id,
+                    format_topic_name(event, user_name=user_name),
+                )
+        card_message_id = await self._gateway.send_card(
+            config.operator_chat_id,
+            format_escalation_card(event, user_name=user_name, username=ctx.username),
+            thread_id=thread_id,
+            callback_text=RELEASE_BUTTON_TEXT,
+            callback_data=release_callback_data(session.session_id),
+        )
+        topic_id = thread_id if config.use_forum_topics else card_message_id
+        expires_at = await self._repository.mark_escalated(
+            session.session_id,
+            topic_id=topic_id,
+            escalation_id=event.escalation_id,
+            timeout_minutes=self._timeout_minutes(),
+        )
+        await self._schedule_escalation_timeout(session.session_id, event.escalation_id, expires_at)
+        await self._save_escalation_event(session.session_id, event.escalation_id)
+
+    async def _schedule_escalation_timeout(
+        self,
+        session_id: str,
+        escalation_id: int,
+        expires_at: datetime | None,
+    ) -> None:
+        if expires_at is not None and self._timer is not None:
+            await self._timer.schedule(
+                session_id=session_id,
+                escalation_id=escalation_id,
+                expected_expires_at=expires_at,
+            )
+
+    async def _save_escalation_event(self, session_id: str, escalation_id: int) -> None:
+        if self._messages is None:
+            return
+        await self._messages.save_system(
+            session_id,
+            ESCALATION_EVENT_TEXT,
+            correlation_id=escalation_correlation_id(escalation_id),
+        )
+
+    async def _send_escalation_notice(
+        self,
+        chat_id: int,
+        session_id: str,
+        config: TelegramBotConfig,
+        *,
+        remove_reply_keyboard: bool = False,
+    ) -> None:
         """Уведомление о переводе на оператора; при включённой опции — с кнопкой отмены."""
+        if remove_reply_keyboard:
+            await self._scenario_renderer.clear_reply_keyboard(chat_id, text=config.escalation_user_notice)
+            return
         if not config.allow_user_cancel_escalation:
             await self._gateway.send_text(chat_id, config.escalation_user_notice)
             return
