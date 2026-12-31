@@ -14,6 +14,8 @@ from ai_runner_client.escalation_consumer import EscalationConsumer
 from ai_runner_client.escalation_timeout import EscalationTimeoutBroker, EscalationTimeoutMessage
 from ai_runner_client.http_client import AiRunnerClient
 from ai_runner_client.logging import configure_logging
+from ai_runner_client.scenario_consumer import ScenarioEventConsumer
+from ai_runner_client.scenario_manager import DynamicScenarioManager
 from ai_runner_client.session_messages import SessionMessageRecorder
 from ai_runner_client.settings import secret_value
 from web_chat_widget.bridges import create_operator_bridge
@@ -23,7 +25,7 @@ from web_chat_widget.escalation_handler import EscalationHandler
 from web_chat_widget.release import EscalationTimeoutHandler, create_release_use_case
 from web_chat_widget.repository import ChatRepository
 from web_chat_widget.routes import OperatorCallbacks, WidgetServices, router
-from web_chat_widget.widget_config import WebWidgetConfig, effective_timeout_minutes
+from web_chat_widget.widget_config import WebWidgetConfig, configured_agent_ids, effective_timeout_minutes
 
 logger = logging.getLogger(__name__)
 
@@ -50,6 +52,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         api_key=settings.ai_runner_api_key,
     )
     messages = SessionMessageRecorder(core=ai_runner, service_code=settings.service_code)
+    scenario_manager = DynamicScenarioManager(client=ai_runner)
     # Поздняя привязка: консьюмер таймеров ссылается на обработчик, который сам
     # ссылается на брокер — цикл разрывается присваиванием после сборки.
     timeout_handler_ref: list[EscalationTimeoutHandler] = []
@@ -65,6 +68,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     async def _on_config_reloaded(config: WebWidgetConfig) -> None:
         if timeout_handler_ref:
             await timeout_handler_ref[0].apply_timeout_config(config.escalation_timeout_minutes)
+        await scenario_manager.sync_agents(configured_agent_ids(config))
 
     config_manager = DynamicConfigManager[WebWidgetConfig](
         client=ai_runner,
@@ -128,6 +132,11 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         exchange_name=settings.rabbitmq_escalation_exchange,
         on_escalation=escalation_handler.on_escalation,
     )
+    scenario_consumer = ScenarioEventConsumer(
+        service_code=settings.service_code,
+        rabbitmq_url=settings.rabbitmq_url,
+        on_event=scenario_manager.handle_event,
+    )
 
     app.state.services = WidgetServices(
         config=config_manager,
@@ -139,6 +148,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         releaser=releaser,
         timer=timeout_broker,
         messages=messages,
+        scenarios=scenario_manager,
     )
 
     # Регистрация в ai-runner обязательна: без конфига сервис не знает агента и текстов.
@@ -146,6 +156,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     await config_manager.start()
     await bridge.start()
     await escalation_consumer.start()
+    await scenario_consumer.start()
     # Таймеры не переживают перезапуск контейнера — восстанавливаем их из БД.
     await timeout_handler.apply_timeout_config(
         (config_manager.current_config or WebWidgetConfig()).escalation_timeout_minutes
@@ -153,6 +164,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     try:
         yield
     finally:
+        await scenario_consumer.stop()
         await escalation_consumer.stop()
         await bridge.stop()
         await timeout_broker.stop()

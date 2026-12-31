@@ -17,11 +17,13 @@ from ai_runner_client.escalation_consumer import EscalationConsumer
 from ai_runner_client.escalation_timeout import EscalationTimeoutBroker, EscalationTimeoutMessage
 from ai_runner_client.http_client import AiRunnerClient
 from ai_runner_client.logging import configure_logging
+from ai_runner_client.scenario_consumer import ScenarioEventConsumer
+from ai_runner_client.scenario_manager import DynamicScenarioManager
 from ai_runner_client.session_messages import SessionMessageRecorder
 from ai_runner_client.settings import secret_value
 from ai_runner_client.telegram import create_telegram_bot
 from tg_universal_bot.aiogram_gateway import AiogramGateway
-from tg_universal_bot.bot_config import TelegramBotConfig, effective_timeout_minutes
+from tg_universal_bot.bot_config import TelegramBotConfig, configured_agent_ids, effective_timeout_minutes
 from tg_universal_bot.env_settings import TgBotEnvSettings
 from tg_universal_bot.handlers import OperatorHandlers, UserContext, UserHandlers
 from tg_universal_bot.handlers.operator import RELEASE_CALLBACK_PREFIX
@@ -226,6 +228,7 @@ async def run() -> None:
         api_key=settings.ai_runner_api_key,
     )
     messages = SessionMessageRecorder(core=ai_runner, service_code=settings.service_code)
+    scenario_manager = DynamicScenarioManager(client=ai_runner)
     # Поздняя привязка: консьюмер таймеров ссылается на обработчик, который сам
     # ссылается на брокер — цикл разрывается присваиванием после сборки.
     timeout_handler_ref: list[EscalationTimeoutHandler] = []
@@ -241,6 +244,7 @@ async def run() -> None:
     async def _on_config_reloaded(config: TelegramBotConfig) -> None:
         if timeout_handler_ref:
             await timeout_handler_ref[0].apply_timeout_config(config.escalation_timeout_minutes)
+        await scenario_manager.sync_agents(configured_agent_ids(config))
 
     config_manager = DynamicConfigManager[TelegramBotConfig](
         client=ai_runner,
@@ -283,6 +287,7 @@ async def run() -> None:
         timer=timeout_broker,
         timeout_minutes=_timeout_minutes,
         messages=messages,
+        scenario_provider=scenario_manager,
     )
     operator_handlers = OperatorHandlers(
         config_manager=config_manager,
@@ -301,6 +306,11 @@ async def run() -> None:
         exchange_name=settings.rabbitmq_escalation_exchange,
         on_escalation=operator_handlers.handle_escalation,
     )
+    scenario_consumer = ScenarioEventConsumer(
+        service_code=settings.service_code,
+        rabbitmq_url=settings.rabbitmq_url,
+        on_event=scenario_manager.handle_event,
+    )
 
     dispatcher = Dispatcher()
     dispatcher.include_router(
@@ -314,6 +324,7 @@ async def run() -> None:
     await timeout_broker.start()
     await config_manager.start()
     await escalation_consumer.start()
+    await scenario_consumer.start()
     # Таймеры живут только в RabbitMQ — после рестарта восстанавливаем их из БД.
     await timeout_handler.apply_timeout_config(
         (config_manager.current_config or TelegramBotConfig()).escalation_timeout_minutes
@@ -321,6 +332,7 @@ async def run() -> None:
     try:
         await dispatcher.start_polling(bot)
     finally:
+        await scenario_consumer.stop()
         await escalation_consumer.stop()
         await timeout_broker.stop()
         await config_manager.stop()

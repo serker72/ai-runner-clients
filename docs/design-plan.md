@@ -765,3 +765,120 @@ class WebWidgetConfig(BaseModel):
    - **fallback для обоих направлений**: первый вызов `send_html` падает с ошибкой парсинга HTML → пишется `WARNING`, второй вызов `send_html` получает `plain_message`, возвращается `message_id`, сохранение в историю по-прежнему получает чистый `text`;
    - **без лишнего повтора**: если `html_text` не передан (`html_message == plain_message`) либо ошибка не относится к форматированию (`bot was blocked` / `chat not found` / таймаут), повторной отправки не происходит и исключение пробрасывается.
 3. Прогнать `make lint` и `make test`.
+
+---
+
+## Шаг 16. Сценарии агентов в SDK: HTTP-клиент, `DynamicScenarioManager` и hot-reload `agent.scenario_updated` — **Выполнена**
+
+Цель: добавить в общий SDK `ai-runner-clients` клиентский метод получения сценариев по HTTP (`ETag`/`If-None-Match`), кэш-менеджер `DynamicScenarioManager` (симметричный `DynamicConfigManager`), обработку события `agent.scenario_updated` из RabbitMQ и интеграцию со стартом/перезагрузкой конфига в клиентских сервисах (`tg_universal_bot`, `web_chat_widget`).
+
+Принципиальные ограничения:
+- Обработчики сообщений/апдейтов пользователя (`aiogram`, веб-запросы) читают сценарий синхронно из памяти (`scenario_manager.get(agent_id)`) — 0 сетевых запросов на клик пользователя.
+- При невалидном ответе API или сбое сети сохраняется предыдущая валидная версия сценария в памяти (как в `DynamicConfigManager`).
+- Клиентские схемы сценариев должны быть устойчивы к появлению новых каналов в будущем (незнакомые ключи внутри `channels` игнорируются, а не роняют валидацию).
+- В рамках этой задачи не переписывать UI-обработчики диалога на рендеринг узлов YAML (это следующий этап) — обеспечить полностью рабочий, протестированный слой хранения/синхронизации и проброс `DynamicScenarioManager` в сервисы.
+
+### 16.1. Разведка репозитория
+Изучить существующую реализацию:
+- `AiRunnerClient` (метод `_request`, обработку HTTP-статусов `304`/`404`, ретраи, модели ответов);
+- `DynamicConfigManager` (колбэки `_notify_reloaded`, обработку `ValidationError`, логирование);
+- RabbitMQ-консьюмер событий `client.config_updated` (как задаются exchange, queue, routing key, десериализация событий и маршрутизация);
+- как `tg_universal_bot` и `web_chat_widget` извлекают список доступных `agent_id` из `current_config` и управляют жизненным циклом менеджеров на старте и остановке приложения.
+
+### 16.2. Pydantic-модели сценариев и событий в общем SDK
+Добавить модуль моделей (например, `scenarios.py` рядом с моделями `AiRunnerClient`):
+1. **Контракт HTTP-ответа `AgentScenarioResponse`:**
+   - `agent_id: int`
+   - `schema_version: int`
+   - `content_hash: str`
+   - `updated_at: datetime`
+   - `scenario: AgentScenarioDefinition` (или `dict[str, Any]`, валидируемый в `AgentScenarioDefinition` внутри `DynamicScenarioManager` — по тому же принципу, как `ClientConfigResponse.config` валидируется в `DynamicConfigManager.refresh`, чтобы клиентский метод не падал на деталях схемы и менеджер мог безопасно оставить старую версию).
+2. **Схемы графа (`AgentScenarioDefinition`):**
+   - Отразить каноническую схему из `ai-runners`: `version: Literal[1]`, `entry: str`, `nodes: dict[str, ScenarioNode]` (`MenuNode`, `InputNode`, `MessageNode`, `BuiltinFlowNode`), `MenuButton`, блоки `channels.telegram` и `channels.web`.
+   - Для контейнера `channels` (и неизвестных будущих каналов) использовать `extra="ignore"`, чтобы добавление, например, `channels.max` на сервере не ломало существующих клиентов.
+   - Добавить удобный вспомогательный метод/структуру `CachedAgentScenario(agent_id, schema_version, content_hash, updated_at, scenario)`.
+3. **Схема события RabbitMQ `AgentScenarioUpdatedEvent`:**
+   - `event: Literal["agent.scenario_updated"]`
+   - `agent_id: int`
+   - `is_active: bool`
+   - `content_hash: str | None = None`
+   - `updated_at: datetime`
+
+### 16.3. Метод `AiRunnerClient.get_agent_scenario`
+Добавить в `AiRunnerClient` метод:
+```python
+async def get_agent_scenario(
+    self,
+    agent_id: int,
+    *,
+    etag: str | None = None,
+) -> ScenarioFetchResult:
+```
+Поведение:
+- Делает `GET {API_PREFIX}/agents/{agent_id}/scenario` с заголовком `If-None-Match: f'"{etag}"'` (если `etag` передан).
+- Корректно различает 3 штатных HTTP-ответа (не считая `304` и `404` ошибками для ретраев):
+  - `200 OK` → `ScenarioFetchResult(status="ok", data=AgentScenarioResponse.model_validate(response.json()))` (если сервер вернул `ETag`, `content_hash` берётся из тела ответа);
+  - `304 Not Modified` → `ScenarioFetchResult(status="not_modified", data=None)`;
+  - `404 Not Found` → `ScenarioFetchResult(status="not_found", data=None)`.
+- Сетевые ошибки и `5xx` обрабатываются стандартным механизмом ретраев `_request` и пробрасываются наверх, чтобы `DynamicScenarioManager` залогировал сбой и сохранил старую валидную версию.
+
+### 16.4. `DynamicScenarioManager` в общем SDK
+Создать класс `DynamicScenarioManager` рядом с `DynamicConfigManager` в том же стиле логирования и типизации:
+- Хранит в памяти:
+  - `_tracked_agent_ids: set[int]` — актуальный набор агентов, обслуживаемых сервисом;
+  - `_scenarios: dict[int, CachedAgentScenario]` — кэш валидных сценариев по `agent_id`;
+  - пер-агентные `asyncio.Lock` (или один `asyncio.Lock` на операции обновления по `agent_id`), чтобы параллельные `sync_agents` и события из RabbitMQ не перезаписали свежее состояние старым.
+- **Синхронное чтение из RAM (для хендлеров):**
+  - `get(self, agent_id: int) -> CachedAgentScenario | None` — возвращает запись из `_scenarios` без I/O.
+- **Обновление одного агента `async def refresh_agent(self, agent_id: int) -> CachedAgentScenario | None`:**
+  - Передаёт текущий `etag = cached.content_hash` (если агент уже в кэше) в `self._client.get_agent_scenario(agent_id, etag=etag)`.
+  - `status == "not_modified"` → ничего не меняет, возвращает текущий кэш.
+  - `status == "not_found"` → удаляет `agent_id` из `_scenarios` (если был), логирует `INFO` (`scenario removed or absent`), возвращает `None`.
+  - `status == "ok"` → валидирует `data.scenario` в `AgentScenarioDefinition`:
+    - при `ValidationError` → логирует `logger.exception("invalid scenario received, keeping previous valid version", extra={...})` и **оставляет предыдущую версию в `_scenarios`**;
+    - при успехе → сохраняет новый `CachedAgentScenario` в `_scenarios`, логирует `INFO` (`scenario reloaded`) и вызывает зарегистрированные `on_updated` колбэки (если подключены).
+  - При HTTP/сетевом исключении → логирует `logger.warning` / `logger.exception` и **сохраняет предыдущую валидную версию** (не роняет синхронизацию остальных агентов).
+- **Синхронизация списка агентов `async def sync_agents(self, agent_ids: Iterable[int]) -> None`:**
+  - Обновляет `_tracked_agent_ids = set(agent_ids)`.
+  - Удаляет из `_scenarios` агентов, которых больше нет в `_tracked_agent_ids`.
+  - Для каждого `agent_id` из `_tracked_agent_ids` вызывает `refresh_agent(agent_id)` (уже загруженные агенты уйдут с `If-None-Match` и мгновенно получат `304`, если ничего не менялось; сбой одного агента не прерывает загрузку остальных).
+- **Обработка события RabbitMQ `async def handle_event(self, event: AgentScenarioUpdatedEvent) -> None`:**
+  - Если `event.agent_id not in self._tracked_agent_ids` → игнорирует (`logger.debug`).
+  - Если `not event.is_active` → сразу удаляет `event.agent_id` из `_scenarios` без HTTP-запроса и логирует `INFO`.
+  - Если у закэшированного сценария `content_hash == event.content_hash` (и `event.content_hash is not None`) → пропускает без HTTP-запроса (`logger.debug`).
+  - Иначе → вызывает `await self.refresh_agent(event.agent_id)`.
+
+### 16.5. Подписка на `agent.scenario_updated` в RabbitMQ
+- Проверить реализацию консьюмера `client.config_updated` в SDK / сервисах и настройку привязки очереди к exchange `rabbitmq_clients_config_exchange`.
+- Добавить подписку на routing key события `agent.scenario_updated` (точно такой же, какой задан в `ai-runners` в Плане 1 — сверить тип exchange и binding!).
+- При получении сообщения:
+  - валидировать payload через `AgentScenarioUpdatedEvent`; при ошибке валидации логировать `WARNING` и подтверждать/не ронять консьюмер;
+  - передавать событие в `await scenario_manager.handle_event(event)`.
+
+### 16.6. Интеграция в сервисы (`tg_universal_bot` и `web_chat_widget`)
+1. **`tg_universal_bot`:**
+   - Создать экземпляр `DynamicScenarioManager(client=ai_runner_client)`.
+   - Подключить к `DynamicConfigManager` через механизм `_notify_reloaded` (существующий хук или добавление колбэка): при каждой загрузке/перезагрузке конфига извлекать актуальный список `agent_id` (из `available_agents` / `default_agent_id` в конфиге бота) и вызывать `await scenario_manager.sync_agents(agent_ids)`.
+   - Убедиться, что на старте бота первый `config_manager.refresh()` автоматически прогревает `scenario_manager` до начала приёма апдейтов (или сразу на старте).
+   - Подключить RabbitMQ-подписку `agent.scenario_updated` к `scenario_manager.handle_event`.
+   - Пробросить `scenario_manager` (или `get_scenario` через порт/зависимость) в слой хендлеров без нарушения чистой архитектуры и без изменения текущего поведения AI-чата (в хендлерах пока только доступность зависимости / точка расширения для следующего этапа рендеринга).
+2. **`web_chat_widget`:**
+   - Проверить, как `web_chat_widget` использует `DynamicConfigManager` и RabbitMQ.
+   - Если у него есть серверная часть на том же SDK — подключить `DynamicScenarioManager` по той же схеме (`sync_agents` из `_notify_reloaded` + подписка на `agent.scenario_updated`) и проверить, нужен ли тонкий endpoint отдачи кэшированного сценария во фронтенд виджета (если нужен прямо сейчас — добавить, если фронтенд пока не трогаем — отметить в отчёте).
+
+### 16.7. Тесты и проверки
+- Unit-тесты `AiRunnerClient.get_agent_scenario`:
+  - `200 OK` с `AgentScenarioResponse` и передачей заголовка `If-None-Match` при заданном `etag`;
+  - `304 Not Modified` → `status="not_modified"`, без ретраев;
+  - `404 Not Found` → `status="not_found"`, без ретраев.
+- Unit-тесты `DynamicScenarioManager`:
+  - `sync_agents` загружает сценарии для новых `agent_id`, удаляет убранных агентов и не падает целиком, если один из агентов вернул ошибку;
+  - `get(agent_id)` возвращает сценарий синхронно из памяти;
+  - `304 Not Modified` сохраняет существующий кэш;
+  - `404 Not Found` удаляет сценарий из кэша;
+  - `ValidationError` или сетевая ошибка при обновлении **сохраняют предыдущую валидную версию**;
+  - неизвестный канал в блоке `channels` (например, `channels.new_channel`) не ломает валидацию;
+  - `handle_event`: чужой `agent_id` игнорируется (0 HTTP-запросов); `is_active=False` удаляет кэш без HTTP; совпадающий `content_hash` пропускается без HTTP; новый `content_hash` запускает `refresh_agent`.
+- Тест связки `DynamicConfigManager` → `_notify_reloaded` → `DynamicScenarioManager.sync_agents` и тест RabbitMQ-консьюмера на `agent.scenario_updated` (включая битый payload).
+- Прогнать `make lint` (`ruff check`, `ruff format --check`, `mypy`) и `make test`.
+- В итоговом отчёте указать: подтверждение совпадения routing key с `ai-runners`, как `tg_universal_bot` извлекает `agent_id` для `sync_agents` и статус интеграции в `web_chat_widget`.

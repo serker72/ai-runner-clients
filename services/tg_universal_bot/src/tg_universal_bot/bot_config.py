@@ -123,6 +123,17 @@ def resolve_agent_id(config: TelegramBotConfig, agent_name: str) -> int | None:
     return None
 
 
+def configured_agent_ids(config: TelegramBotConfig) -> list[int]:
+    """Все ``agent_id`` из конфига: ``available_agents`` и ``default_agent_id``."""
+    ids: set[int] = set()
+    if config.default_agent_id is not None:
+        ids.add(config.default_agent_id)
+    for option in config.available_agents:
+        if option.agent_id is not None:
+            ids.add(option.agent_id)
+    return sorted(ids)
+
+
 def resolve_agent_name_by_id(config: TelegramBotConfig, agent_id: int) -> str | None:
     """Актуальное имя агента по ``agent_id`` (``None`` — агент в конфиге не найден).
 

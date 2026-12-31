@@ -99,6 +99,13 @@ class WebWidgetConfig(BaseModel):
     request_timeout_seconds: int = Field(default=60, description="Таймаут ожидания ответа ai-runner")
 
 
+def configured_agent_ids(config: WebWidgetConfig) -> list[int]:
+    """Список ``agent_id``, обслуживаемых виджетом (сейчас только агент по умолчанию)."""
+    if config.default_agent_id is None:
+        return []
+    return [config.default_agent_id]
+
+
 def effective_timeout_minutes(minutes: int | None) -> int | None:
     """Нормализует настройку таймаута: ``None`` и ``<= 0`` выключают автовозврат."""
     if minutes is None or minutes <= 0:

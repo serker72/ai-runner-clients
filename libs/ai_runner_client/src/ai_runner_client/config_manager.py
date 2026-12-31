@@ -66,7 +66,8 @@ class DynamicConfigManager[T: BaseModel]:
     async def start(self) -> None:
         """Регистрирует клиента в ``ai-runner`` и подписывается на обновления конфига."""
         response = await self._register_with_backoff()
-        self._apply(response)
+        config = self._apply(response)
+        await self._notify_reloaded(config)
 
         self._connection = await self._connect(self._rabbitmq_url)
         channel = await self._connection.channel()
@@ -179,7 +180,9 @@ class DynamicConfigManager[T: BaseModel]:
                 delay *= 2
         raise RuntimeError(f"cannot register client {self.service_code!r} in ai-runner") from last_error
 
-    def _apply(self, response: ClientConfigResponse) -> None:
-        self.current_config = self._config_model.model_validate(response.config)
+    def _apply(self, response: ClientConfigResponse) -> T:
+        config = self._config_model.model_validate(response.config)
+        self.current_config = config
         self.is_active = response.is_active
         self.config_version = response.config_version
+        return config

@@ -9,6 +9,7 @@ from typing import Any, Final
 import httpx
 from pydantic import BaseModel, SecretStr
 
+from ai_runner_client.scenarios import AgentScenarioResponse, ScenarioFetchResult
 from ai_runner_client.schemas import (
     ClientConfigResponse,
     RunRequest,
@@ -99,6 +100,34 @@ class AiRunnerClient:
         )
         return RunResponse.model_validate(response.json())
 
+    async def get_agent_scenario(
+        self,
+        agent_id: int,
+        *,
+        etag: str | None = None,
+    ) -> ScenarioFetchResult:
+        """Получает сценарий агента с условным запросом ``If-None-Match``.
+
+        Штатные ответы ``200``, ``304`` и ``404`` не считаются ошибками и не
+        ретраятся; сетевые ошибки и ``5xx`` обрабатываются штатным механизмом
+        ретраев и пробрасываются наверх.
+        """
+        headers = {"If-None-Match": f'"{etag}"'} if etag is not None else None
+        response = await self._request(
+            "GET",
+            f"{API_PREFIX}/agents/{agent_id}/scenario",
+            headers=headers,
+            allowed_statuses=frozenset({304, 404}),
+        )
+        if response.status_code == 304:
+            return ScenarioFetchResult(status="not_modified", data=None)
+        if response.status_code == 404:
+            return ScenarioFetchResult(status="not_found", data=None)
+        return ScenarioFetchResult(
+            status="ok",
+            data=AgentScenarioResponse.model_validate(response.json()),
+        )
+
     async def release_session(self, session_id: str) -> SessionStatusResponse:
         """Возвращает сессию от оператора к ИИ."""
         response = await self._request("POST", f"{API_PREFIX}/sessions/{session_id}/release")
@@ -130,13 +159,15 @@ class AiRunnerClient:
         path: str,
         *,
         json_body: dict[str, Any] | None = None,
+        headers: dict[str, str] | None = None,
+        allowed_statuses: frozenset[int] = frozenset(),
     ) -> httpx.Response:
         last_error: httpx.HTTPError | None = None
         for attempt in range(self._max_retries + 1):
             if attempt:
                 await asyncio.sleep(self._backoff_factor * (2 ** (attempt - 1)))
             try:
-                response = await self._client.request(method, path, json=json_body)
+                response = await self._client.request(method, path, json=json_body, headers=headers)
             except httpx.TransportError as exc:
                 last_error = exc
                 logger.warning(
@@ -155,6 +186,8 @@ class AiRunnerClient:
                     response=response,
                 )
                 continue
+            if response.status_code in allowed_statuses:
+                return response
             response.raise_for_status()
             return response
 

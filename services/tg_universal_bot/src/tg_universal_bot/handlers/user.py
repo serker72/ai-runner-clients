@@ -12,6 +12,7 @@ import httpx
 
 from ai_runner_client.escalation_release import ReleaseReason
 from ai_runner_client.escalation_timeout import EscalationTimer
+from ai_runner_client.scenarios import CachedAgentScenario
 from ai_runner_client.session_messages import escalation_correlation_id
 from tg_universal_bot.bot_config import (
     AgentOption,
@@ -21,7 +22,13 @@ from tg_universal_bot.bot_config import (
 )
 from tg_universal_bot.formatting import format_agent_menu_text, format_assistant_message, format_user_message
 from tg_universal_bot.handlers._common import send_html_with_fallback
-from tg_universal_bot.ports import AgentRunner, ConfigProvider, SessionMessages, TelegramGateway
+from tg_universal_bot.ports import (
+    AgentRunner,
+    ConfigProvider,
+    ScenarioProvider,
+    SessionMessages,
+    TelegramGateway,
+)
 from tg_universal_bot.repository import SessionRepository, SessionSnapshot, build_session_id
 
 if TYPE_CHECKING:
@@ -64,6 +71,7 @@ class UserHandlers:
         timer: EscalationTimer | None = None,
         timeout_minutes: Callable[[], int | None] | None = None,
         messages: SessionMessages | None = None,
+        scenario_provider: ScenarioProvider | None = None,
     ) -> None:
         self._config_manager = config_manager
         self._repository = repository
@@ -75,6 +83,13 @@ class UserHandlers:
         self._timer = timer
         self._timeout_minutes = timeout_minutes or (lambda: None)
         self._messages = messages
+        self._scenario_provider = scenario_provider
+
+    def get_scenario(self, agent_id: int) -> CachedAgentScenario | None:
+        """Точка расширения: закэшированный сценарий агента из памяти (без I/O)."""
+        if self._scenario_provider is None:
+            return None
+        return self._scenario_provider.get(agent_id)
 
     @property
     def config(self) -> TelegramBotConfig:

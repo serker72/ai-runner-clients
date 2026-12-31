@@ -5,10 +5,17 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import Any, Protocol, TypeVar
 
+from ai_runner_client.scenarios import CachedAgentScenario
 from ai_runner_client.schemas import RunResponse, SessionStatusResponse
 from tg_universal_bot.bot_config import AgentOption
 
 T_co = TypeVar("T_co", covariant=True)
+
+
+class ScenarioProvider(Protocol):
+    """Синхронный доступ к закэшированному сценарию агента (без сетевых запросов)."""
+
+    def get(self, agent_id: int) -> CachedAgentScenario | None: ...
 
 
 class ConfigProvider(Protocol[T_co]):

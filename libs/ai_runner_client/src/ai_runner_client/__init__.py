@@ -16,6 +16,18 @@ from ai_runner_client.escalation_timeout import (
 )
 from ai_runner_client.http_client import AiRunnerClient
 from ai_runner_client.logging import configure_logging
+from ai_runner_client.scenario_consumer import (
+    SCENARIO_UPDATED_ROUTING_KEY,
+    ScenarioEventConsumer,
+)
+from ai_runner_client.scenario_manager import DynamicScenarioManager
+from ai_runner_client.scenarios import (
+    AgentScenarioDefinition,
+    AgentScenarioResponse,
+    AgentScenarioUpdatedEvent,
+    CachedAgentScenario,
+    ScenarioFetchResult,
+)
 from ai_runner_client.schemas import (
     ClientConfigResponse,
     ConfigUpdatedEvent,
@@ -39,11 +51,17 @@ __version__ = "0.1.0"
 
 __all__ = [
     "ESCALATION_EVENT_TEXT",
+    "SCENARIO_UPDATED_ROUTING_KEY",
+    "AgentScenarioDefinition",
+    "AgentScenarioResponse",
+    "AgentScenarioUpdatedEvent",
     "AiRunnerClient",
     "BaseClientEnvSettings",
+    "CachedAgentScenario",
     "ClientConfigResponse",
     "ConfigUpdatedEvent",
     "DynamicConfigManager",
+    "DynamicScenarioManager",
     "EscalationConsumer",
     "EscalationEvent",
     "EscalationReleaseOutcome",
@@ -54,6 +72,8 @@ __all__ = [
     "ReleaseReason",
     "RunRequest",
     "RunResponse",
+    "ScenarioEventConsumer",
+    "ScenarioFetchResult",
     "SessionMessageRecorder",
     "SessionMessageResponse",
     "SessionMessageRole",

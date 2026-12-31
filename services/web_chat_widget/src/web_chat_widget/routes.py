@@ -20,7 +20,7 @@ from ai_runner_client.session_messages import escalation_correlation_id
 from web_chat_widget.bridges.base import OperatorBridge
 from web_chat_widget.connection_manager import ConnectionManager
 from web_chat_widget.payloads import escalation_state_payload, message_payload, notice_payload
-from web_chat_widget.ports import AgentRunner, ConfigProvider, SessionMessages
+from web_chat_widget.ports import AgentRunner, ConfigProvider, ScenarioProvider, SessionMessages
 from web_chat_widget.release import SessionReleaser
 from web_chat_widget.repository import ChatRepository, SessionSnapshot
 from web_chat_widget.widget_config import WebWidgetConfig, effective_timeout_minutes
@@ -50,6 +50,7 @@ class WidgetServices:
     releaser: SessionReleaser
     timer: EscalationTimer | None = None
     messages: SessionMessages | None = None
+    scenarios: ScenarioProvider | None = None
 
     def current_config(self) -> WebWidgetConfig:
         """Актуальный конфиг; значения по умолчанию, пока ``ai-runner`` не ответил."""
