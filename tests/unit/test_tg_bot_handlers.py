@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import re
 from collections.abc import Sequence
 from dataclasses import dataclass, replace
@@ -9,7 +10,10 @@ from datetime import UTC, datetime, timedelta
 from typing import Any
 
 import httpx
+import pytest
 from aiogram import Bot, Dispatcher, Router
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.methods import SendMessage
 from aiogram.types import Message, Update
 
 from ai_runner_client.escalation_release import EscalationReleaseOutcome
@@ -21,7 +25,9 @@ from tg_universal_bot.bot_config import AgentOption, TelegramBotConfig
 from tg_universal_bot.formatting import (
     escape_html,
     format_assistant_message,
+    format_operator_message,
     format_system_closed_card,
+    format_user_message,
     split_text,
 )
 from tg_universal_bot.handlers.operator import OperatorHandlers, release_callback_data
@@ -73,6 +79,8 @@ class FakeGateway:
     def __init__(self) -> None:
         self.messages: list[SentMessage] = []
         self.html_messages: list[SentMessage] = []
+        self.html_attempts: list[SentMessage] = []
+        self.html_errors: list[Exception] = []
         self.typing: list[int] = []
         self.topics: list[tuple[int, str]] = []
         self.cards: list[SentCard] = []
@@ -93,6 +101,9 @@ class FakeGateway:
         return self._next_message_id
 
     async def send_html(self, chat_id: int, text: str, *, thread_id: int | None = None) -> int:
+        self.html_attempts.append(SentMessage(chat_id=chat_id, text=text, thread_id=thread_id))
+        if self.html_errors:
+            raise self.html_errors.pop(0)
         self.html_messages.append(SentMessage(chat_id=chat_id, text=text, thread_id=thread_id))
         self._next_message_id += 1
         return self._next_message_id
@@ -1988,6 +1999,7 @@ def make_tg_message(
     thread_id: int | None = None,
     reply_to_message_id: int | None = None,
     reply_to_text: str = "Тикет #7",
+    entities: list[dict[str, Any]] | None = None,
 ) -> Message:
     """Реалистичный ``Message`` из Telegram Bot API (только нужные поля)."""
     payload: dict[str, Any] = {
@@ -1999,6 +2011,8 @@ def make_tg_message(
         "from_user": {"id": user_id, "is_bot": False, "first_name": "Иван"},
         "text": text,
     }
+    if entities is not None:
+        payload["entities"] = entities
     if thread_id is not None:
         payload["message_thread_id"] = thread_id
     if reply_to_message_id is not None:
@@ -2180,3 +2194,244 @@ async def test_private_client_message_still_reaches_user_handler() -> None:
     )
 
     assert fixture.ai_runner.run_calls[-1]["prompt"] == "Здравствуйте!"
+
+
+# --- Сохранение форматирования при пересылке (Шаг 15) ----------------------
+
+
+def telegram_bad_request(message: str) -> TelegramBadRequest:
+    """``TelegramBadRequest`` с произвольным текстом ошибки Bot API."""
+    return TelegramBadRequest(SendMessage(chat_id=1, text="x"), message)
+
+
+def code_entity(text: str, fragment: str) -> list[dict[str, Any]]:
+    """Сущность ``code`` для единственного вхождения ``fragment`` в ``text``."""
+    offset = text.index(fragment)
+    return [{"type": "code", "offset": offset, "length": len(fragment)}]
+
+
+def test_format_operator_message_uses_html_text_without_re_escaping() -> None:
+    html_text = "Смотри <code>код</code> и &lt;tag&gt;"
+
+    assert format_operator_message("Смотри код и <tag>", html_text=html_text) == (f"👩‍💼 <b>Оператор:</b> {html_text}")
+    assert format_operator_message("a < b & c") == "👩‍💼 <b>Оператор:</b> a &lt; b &amp; c"
+    assert format_operator_message("a < b & c", html_text="") == "👩‍💼 <b>Оператор:</b> a &lt; b &amp; c"
+
+
+def test_format_user_message_uses_html_text_and_keeps_ticket_prefix() -> None:
+    html_text = "<b>Где</b> <code>заказ</code>?"
+
+    assert format_user_message("Где заказ?", escalation_id=7, html_text=html_text) == (
+        f"👤 <b>Пользователь (Тикет #7):</b> {html_text}"
+    )
+    assert format_user_message("Где заказ?", html_text=html_text) == f"👤 <b>Пользователь:</b> {html_text}"
+    assert format_user_message("<tag> & x", escalation_id=7) == (
+        "👤 <b>Пользователь (Тикет #7):</b> &lt;tag&gt; &amp; x"
+    )
+    assert format_user_message("<tag> & x", escalation_id=7, html_text="") == (
+        "👤 <b>Пользователь (Тикет #7):</b> &lt;tag&gt; &amp; x"
+    )
+
+
+async def test_operator_reply_in_forum_topic_preserves_html_formatting() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    topic_id = fixture.gateway.cards[0].thread_id
+    router = make_router(fixture)
+    text = "Смотри <tag> & код"
+    entities = code_entity(text, "код")
+
+    await dispatch_message(
+        router,
+        make_tg_message(
+            chat_id=OPERATOR_CHAT_ID,
+            chat_type="supergroup",
+            text=text,
+            thread_id=topic_id,
+            reply_to_message_id=fixture.gateway.cards[0].message_id,
+            entities=entities,
+        ),
+    )
+
+    assert fixture.gateway.html_messages[-1].text == ("👩‍💼 <b>Оператор:</b> Смотри &lt;tag&gt; &amp; <code>код</code>")
+    # В историю ai-runner по-прежнему попадает чистый текст без HTML-тегов.
+    assert (SESSION_ID, "operator", text, "escalation:7") in fixture.message_core.calls
+
+
+async def test_operator_reply_in_single_chat_preserves_html_formatting() -> None:
+    fixture = make_fixture(config=make_config(use_forum_topics=False))
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    card_message_id = fixture.gateway.cards[0].message_id
+    router = make_router(fixture)
+    text = "Уже проверяю <tag> & код"
+    entities = code_entity(text, "код")
+
+    await dispatch_message(
+        router,
+        make_tg_message(
+            chat_id=OPERATOR_CHAT_ID,
+            chat_type="supergroup",
+            text=text,
+            reply_to_message_id=card_message_id,
+            entities=entities,
+        ),
+    )
+
+    assert fixture.gateway.html_messages[-1].text == (
+        "👩‍💼 <b>Оператор:</b> Уже проверяю &lt;tag&gt; &amp; <code>код</code>"
+    )
+    assert (SESSION_ID, "operator", text, "escalation:7") in fixture.message_core.calls
+
+
+async def test_escalated_user_message_to_operator_preserves_html_formatting() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    router = make_router(fixture)
+    text = "Оператор, проверьте <tag> & код"
+    entities = code_entity(text, "код")
+
+    await dispatch_message(
+        router,
+        make_tg_message(
+            chat_id=CHAT_ID,
+            chat_type="private",
+            text=text,
+            entities=entities,
+        ),
+    )
+
+    forwarded = fixture.gateway.html_messages[-1]
+    assert forwarded.chat_id == OPERATOR_CHAT_ID
+    assert forwarded.text == (
+        "👤 <b>Пользователь (Тикет #7):</b> Оператор, проверьте &lt;tag&gt; &amp; <code>код</code>"
+    )
+    assert fixture.ai_runner.run_calls == []
+    # В историю ai-runner сохраняется чистый текст без HTML-тегов.
+    assert (SESSION_ID, "user", text, "escalation:7") in fixture.message_core.calls
+
+
+async def test_active_user_message_sends_plain_text_to_ai_runner() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    router = make_router(fixture)
+    text = "Проверьте <tag> & код"
+    entities = code_entity(text, "код")
+
+    await dispatch_message(
+        router,
+        make_tg_message(
+            chat_id=CHAT_ID,
+            chat_type="private",
+            text=text,
+            entities=entities,
+        ),
+    )
+
+    assert fixture.ai_runner.run_calls[-1]["prompt"] == text
+
+
+async def test_operator_reply_html_fallback_retries_with_plain_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    topic_id = fixture.gateway.cards[0].thread_id
+    assert topic_id is not None
+    fixture.gateway.html_errors.append(telegram_bad_request("Bad Request: can't parse entities: Unsupported start tag"))
+    text = "Смотри <tag> & код"
+    html_text = "Смотри &lt;tag&gt; &amp; <code>код</code>"
+
+    with caplog.at_level(logging.WARNING):
+        delivered = await fixture.operator_handlers.on_operator_message(topic_id, text, html_text=html_text)
+
+    assert delivered is True
+    assert len(fixture.gateway.html_attempts) == 2
+    assert "<code>код</code>" in fixture.gateway.html_attempts[0].text
+    assert fixture.gateway.html_attempts[1].text == "👩‍💼 <b>Оператор:</b> Смотри &lt;tag&gt; &amp; код"
+    assert fixture.gateway.html_messages[-1].text == fixture.gateway.html_attempts[1].text
+    assert (SESSION_ID, "operator", text, "escalation:7") in fixture.message_core.calls
+    warning = next(record for record in caplog.records if record.levelno == logging.WARNING)
+    assert warning.getMessage() == "failed to send formatted html message, retrying with plain escaped text"
+    assert text not in caplog.text
+
+
+async def test_user_message_html_fallback_retries_with_plain_text(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    fixture.gateway.html_errors.append(telegram_bad_request("Bad Request: can't parse entities: Unsupported start tag"))
+    text = "Проверьте <tag> & код"
+    html_text = "Проверьте &lt;tag&gt; &amp; <code>код</code>"
+
+    with caplog.at_level(logging.WARNING):
+        await fixture.user_handlers.on_message(fixture.context, text, html_text=html_text)
+
+    assert len(fixture.gateway.html_attempts) == 2
+    assert "<code>код</code>" in fixture.gateway.html_attempts[0].text
+    assert fixture.gateway.html_attempts[1].text == (
+        "👤 <b>Пользователь (Тикет #7):</b> Проверьте &lt;tag&gt; &amp; код"
+    )
+    assert fixture.gateway.html_messages[-1].text == fixture.gateway.html_attempts[1].text
+    assert (SESSION_ID, "user", text, "escalation:7") in fixture.message_core.calls
+    warning = next(record for record in caplog.records if record.levelno == logging.WARNING)
+    assert warning.getMessage() == "failed to send formatted html message, retrying with plain escaped text"
+    assert text not in caplog.text
+
+
+async def test_html_fallback_not_retried_without_html_text() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    topic_id = fixture.gateway.cards[0].thread_id
+    assert topic_id is not None
+    fixture.gateway.html_errors.append(telegram_bad_request("Bad Request: can't parse entities"))
+
+    with pytest.raises(TelegramBadRequest):
+        await fixture.operator_handlers.on_operator_message(topic_id, "Я на связи")
+
+    assert len(fixture.gateway.html_attempts) == 1
+    assert fixture.gateway.html_messages == []
+
+
+async def test_html_fallback_not_retried_on_fatal_bad_request() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    topic_id = fixture.gateway.cards[0].thread_id
+    assert topic_id is not None
+    fixture.gateway.html_errors.append(telegram_bad_request("Bad Request: bot was blocked by the user"))
+
+    with pytest.raises(TelegramBadRequest):
+        await fixture.operator_handlers.on_operator_message(
+            topic_id,
+            "Я на связи",
+            html_text="<code>Я на связи</code>",
+        )
+
+    assert len(fixture.gateway.html_attempts) == 1
+    assert fixture.gateway.html_messages == []
+
+
+async def test_html_fallback_not_retried_on_timeout() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.operator_handlers.handle_escalation(make_event(7))
+    topic_id = fixture.gateway.cards[0].thread_id
+    assert topic_id is not None
+    fixture.gateway.html_errors.append(TimeoutError("telegram timeout"))
+
+    with pytest.raises(TimeoutError):
+        await fixture.operator_handlers.on_operator_message(
+            topic_id,
+            "Я на связи",
+            html_text="<code>Я на связи</code>",
+        )
+
+    assert len(fixture.gateway.html_attempts) == 1
+    assert fixture.gateway.html_messages == []

@@ -703,3 +703,65 @@ class WebWidgetConfig(BaseModel):
    - сбой `save_session_message` не мешает пересылке сообщения в операторский чат;
    - сообщение-инициатор эскалации не сохраняется повторно со стороны бота.
 3. Прогнать `make lint` и `make test`.
+
+---
+
+## Шаг 15. Сохранение форматирования сообщений при пересылке в обе стороны (`tg_universal_bot`) — **Выполнена**
+
+Цель: сохранять форматирование сообщений (жирный, курсив, `code`, `pre`, ссылки, цитаты и т. д.) при пересылке в обе стороны — и от оператора пользователю, и от пользователя оператору в `tg_universal_bot` — с безопасным fallback на обычный экранированный текст при ошибке отправки HTML. В историю `ai-runners` по-прежнему сохраняется чистый `text` без HTML-тегов.
+
+### 15.1. `services/tg_universal_bot/src/tg_universal_bot/formatting.py`
+- Обновить обе функции, добавив необязательный keyword-only параметр `html_text: str | None = None`:
+  - `format_operator_message(text: str, *, html_text: str | None = None) -> str`:
+    ```python
+    body = html_text if html_text else escape_html(text)
+    return f"👩‍💼 <b>Оператор:</b> {body}"
+    ```
+  - `format_user_message(text: str, *, escalation_id: int | None = None, html_text: str | None = None) -> str`:
+    ```python
+    body = html_text if html_text else escape_html(text)
+    if escalation_id is None:
+        return f"👤 <b>Пользователь:</b> {body}"
+    return f"👤 <b>Пользователь (Тикет #{escalation_id}):</b> {body}"
+    ```
+    (Префикс `Тикет #N` остаётся вне `body`, поэтому его парсинг в едином чате не затронется.)
+
+### 15.2. Общий хелпер отправки HTML с fallback на обычный текст
+- Вынести общий хелпер `send_html_with_fallback(...)` (например, в `handlers/_common.py`), не меняя `ports.py`.
+- Fallback выполняется только при ошибках разметки/валидации HTML (`TelegramBadRequest`: `can't parse entities`, `unsupported start tag`, `unexpected end tag`, `message is too long`) и только если `html_message != plain_message`.
+- При сетевых таймаутах, фатальных ошибках доставки (`chat not found`, `bot was blocked`, нехватка прав) и при отсутствии `html_text` исключение пробрасывается без повторной отправки.
+- В `WARNING`-лог пишется только контекст (`service_code`, `session_id`, `escalation_id`, `thread_id`, направление) и текст ошибки, без полного текста сообщения.
+
+### 15.3. `handlers/operator.py`
+- Добавить `*, html_text: str | None = None` в `on_operator_message`, `on_operator_ticket_reply` и `_deliver_operator_reply` (пробросив его до `_deliver_operator_reply`).
+- В `_deliver_operator_reply` заменить прямой вызов `self._gateway.send_html(...)` на `send_html_with_fallback(...)`:
+  - `html_message=format_operator_message(text, html_text=html_text)`
+  - `plain_message=format_operator_message(text)`
+- В `self._messages.save_operator(...)` по-прежнему передавать обычный `text` (без HTML-тегов).
+- Логику `touch_escalation` и перестановки таймера не менять.
+
+### 15.4. `handlers/user.py`
+- Добавить `*, html_text: str | None = None` в `on_message` и `_forward_to_operator`.
+- В активном режиме в `ai-runners` по-прежнему отправлять только обычный `text` (не прокидывать HTML-теги в LLM).
+- В режиме эскалации (`_forward_to_operator`) заменить прямой вызов `send_html(...)` на `send_html_with_fallback(...)`:
+  - `html_message=format_user_message(text, escalation_id=..., html_text=html_text)`
+  - `plain_message=format_user_message(text, escalation_id=...)`
+  - сохранить текущий `thread_id` (Forum Topics / единый чат).
+- В `save_user(...)` по-прежнему передавать обычный `text` без HTML-тегов.
+
+### 15.5. `main.py`
+- В `handle_operator_message` передавать `html_text=message.html_text` в оба вызова:
+  - `operator_handlers.on_operator_message(topic_id, message.text, html_text=message.html_text)`
+  - `operator_handlers.on_operator_ticket_reply(escalation_id, message.text, html_text=message.html_text)`
+- В клиентском обработчике передавать `html_text=message.html_text` в `user_handlers.on_message(...)`.
+
+### 15.6. Тесты и проверки
+1. Unit-тесты `formatting.py`:
+   - `format_operator_message` и `format_user_message` с `html_text` (без повторного экранирования, префиксы сохраняются);
+   - без `html_text` и с `html_text=""` выполняется `escape_html(text)`.
+2. Тесты в `tests/unit/test_tg_bot_handlers.py`:
+   - **оператор → пользователь** (Forum Topics и реплай по `Тикет #N`): сообщение с `MessageEntity(type="code")` и спецсимволами (`<tag>`, `&`) уходит в `send_html` с `<code>...</code>` и `&lt;tag&gt;`, а в `save_operator` попадает чистый `text` без тегов;
+   - **пользователь → оператор** (`ESCALATED`): форматированное сообщение уходит в `send_html` с `<b>Пользователь (Тикет #N):</b>` и `<code>...</code>`, а в сохранение истории попадает чистый `text`; в режиме `ACTIVE` в `ai-runners` уходит чистый `text`;
+   - **fallback для обоих направлений**: первый вызов `send_html` падает с ошибкой парсинга HTML → пишется `WARNING`, второй вызов `send_html` получает `plain_message`, возвращается `message_id`, сохранение в историю по-прежнему получает чистый `text`;
+   - **без лишнего повтора**: если `html_text` не передан (`html_message == plain_message`) либо ошибка не относится к форматированию (`bot was blocked` / `chat not found` / таймаут), повторной отправки не происходит и исключение пробрасывается.
+3. Прогнать `make lint` и `make test`.

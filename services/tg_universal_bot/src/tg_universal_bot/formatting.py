@@ -118,21 +118,33 @@ def format_system_close_notice(reason: str, escalation_id: int | None = None) ->
     return SYSTEM_TOPIC_NOTICES.get(reason, SYSTEM_TOPIC_NOTICES["operator"])
 
 
-def format_operator_message(text: str) -> str:
-    """Префикс ответа оператора, пересылаемого пользователю."""
-    return f"👩‍💼 <b>Оператор:</b> {escape_html(text)}"
+def format_operator_message(text: str, *, html_text: str | None = None) -> str:
+    """Префикс ответа оператора, пересылаемого пользователю.
+
+    ``html_text`` — уже размеченный HTML из ``Message.html_text`` (сущности
+    Telegram); без него текст экранируется как обычный.
+    """
+    body = html_text if html_text else escape_html(text)
+    return f"👩‍💼 <b>Оператор:</b> {body}"
 
 
-def format_user_message(text: str, *, escalation_id: int | None = None) -> str:
+def format_user_message(
+    text: str,
+    *,
+    escalation_id: int | None = None,
+    html_text: str | None = None,
+) -> str:
     """Префикс сообщения пользователя, пересылаемого в группу операторов.
 
     При наличии активного тикета в префикс добавляется ``Тикет #<id>``, чтобы
     оператор мог ответить реплаем на любое пересланное сообщение в режиме
-    единого чата (без Forum Topics).
+    единого чата (без Forum Topics). ``html_text`` — уже размеченный HTML из
+    ``Message.html_text``; без него текст экранируется как обычный.
     """
+    body = html_text if html_text else escape_html(text)
     if escalation_id is None:
-        return f"👤 <b>Пользователь:</b> {escape_html(text)}"
-    return f"👤 <b>Пользователь (Тикет #{escalation_id}):</b> {escape_html(text)}"
+        return f"👤 <b>Пользователь:</b> {body}"
+    return f"👤 <b>Пользователь (Тикет #{escalation_id}):</b> {body}"
 
 
 def format_agent_menu_text(*, welcome_message: str, agents: Sequence[AgentOption], selected: str) -> str:

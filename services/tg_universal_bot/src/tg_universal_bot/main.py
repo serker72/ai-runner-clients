@@ -123,13 +123,13 @@ def build_router(
             topic_id = message.message_thread_id
             if topic_id is None:  # pragma: no cover - отсечено фильтром выше
                 return
-            await operator_handlers.on_operator_message(topic_id, message.text)
+            await operator_handlers.on_operator_message(topic_id, message.text, html_text=message.html_text)
             return
         escalation_id = extract_ticket_escalation_id(message.reply_to_message)
         if escalation_id is None:
             logger.debug("operator message without ticket number ignored")
             return
-        await operator_handlers.on_operator_ticket_reply(escalation_id, message.text)
+        await operator_handlers.on_operator_ticket_reply(escalation_id, message.text, html_text=message.html_text)
 
     @router.message(CommandStart(), F.chat.type == ChatType.PRIVATE)
     async def handle_start(message: Message) -> None:
@@ -196,7 +196,7 @@ def build_router(
             return
         ctx = _user_context(message)
         if ctx is not None:
-            await user_handlers.on_message(ctx, content)
+            await user_handlers.on_message(ctx, content, html_text=message.html_text)
 
     return router
 

@@ -16,6 +16,7 @@ from tg_universal_bot.formatting import (
     format_release_card,
     format_topic_name,
 )
+from tg_universal_bot.handlers._common import send_html_with_fallback
 from tg_universal_bot.ports import AgentRunner, ConfigProvider, SessionMessages, TelegramGateway
 from tg_universal_bot.repository import SessionRepository, SessionSnapshot
 
@@ -129,16 +130,22 @@ class OperatorHandlers:
             },
         )
 
-    async def on_operator_message(self, topic_id: int, text: str) -> bool:
+    async def on_operator_message(self, topic_id: int, text: str, *, html_text: str | None = None) -> bool:
         """Пересылает ответ оператора пользователю; чужие топики игнорируются."""
         session = await self._repository.get_session_by_topic_id(topic_id)
         if session is None:
             logger.debug("operator message in foreign topic ignored", extra={"escalation_id": None})
             return False
-        await self._deliver_operator_reply(session, text)
+        await self._deliver_operator_reply(session, text, html_text=html_text)
         return True
 
-    async def on_operator_ticket_reply(self, escalation_id: int, text: str) -> bool:
+    async def on_operator_ticket_reply(
+        self,
+        escalation_id: int,
+        text: str,
+        *,
+        html_text: str | None = None,
+    ) -> bool:
         """Ответ оператора реплаем по номеру тикета (режим единого чата).
 
         Доставляется только в активную (не закрытую) сессию, эскалированную
@@ -151,11 +158,28 @@ class OperatorHandlers:
                 extra={"escalation_id": escalation_id, "service_code": self._service_code},
             )
             return False
-        await self._deliver_operator_reply(session, text)
+        await self._deliver_operator_reply(session, text, html_text=html_text)
         return True
 
-    async def _deliver_operator_reply(self, session: SessionSnapshot, text: str) -> None:
-        await self._gateway.send_html(session.chat_id, format_operator_message(text))
+    async def _deliver_operator_reply(
+        self,
+        session: SessionSnapshot,
+        text: str,
+        *,
+        html_text: str | None = None,
+    ) -> None:
+        await send_html_with_fallback(
+            self._gateway,
+            session.chat_id,
+            html_message=format_operator_message(text, html_text=html_text),
+            plain_message=format_operator_message(text),
+            log_context={
+                "service_code": self._service_code,
+                "session_id": session.session_id,
+                "escalation_id": session.last_escalation_id,
+                "direction": "operator_to_user",
+            },
+        )
         # Реплика оператора остаётся в истории диалога ai-runner (best-effort).
         if self._messages is not None:
             await self._messages.save_operator(

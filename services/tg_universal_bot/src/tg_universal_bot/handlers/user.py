@@ -20,6 +20,7 @@ from tg_universal_bot.bot_config import (
     resolve_agent_name_by_id,
 )
 from tg_universal_bot.formatting import format_agent_menu_text, format_assistant_message, format_user_message
+from tg_universal_bot.handlers._common import send_html_with_fallback
 from tg_universal_bot.ports import AgentRunner, ConfigProvider, SessionMessages, TelegramGateway
 from tg_universal_bot.repository import SessionRepository, SessionSnapshot, build_session_id
 
@@ -150,8 +151,12 @@ class UserHandlers:
         await self._gateway.send_text(ctx.chat_id, f"✅ Активный ассистент: {self._agent_title(config, agent)}")
         return True
 
-    async def on_message(self, ctx: UserContext, text: str) -> None:
-        """Входящее сообщение: пересылка оператору при эскалации либо ``/run``."""
+    async def on_message(self, ctx: UserContext, text: str, *, html_text: str | None = None) -> None:
+        """Входящее сообщение: пересылка оператору при эскалации либо ``/run``.
+
+        В ``ai-runner`` (агент или история) всегда уходит обычный ``text``;
+        ``html_text`` используется только для форматирования пересылки оператору.
+        """
         config = self.config
         if not self._config_manager.is_active:
             await self._gateway.send_text(ctx.chat_id, config.maintenance_message)
@@ -171,6 +176,7 @@ class UserHandlers:
                     config,
                     escalation_id=session.last_escalation_id,
                     session_id=session.session_id,
+                    html_text=html_text,
                 )
                 return
 
@@ -304,16 +310,27 @@ class UserHandlers:
         *,
         escalation_id: int | None = None,
         session_id: str | None = None,
+        html_text: str | None = None,
     ) -> None:
         if config.operator_chat_id is None or topic_id is None:
             logger.warning("escalated session has no operator topic, message dropped")
             await self._gateway.send_text(chat_id, config.escalation_user_notice)
             return
-        await self._gateway.send_html(
+        # В едином чате ``topic_id`` — id карточки, а не ``message_thread_id``.
+        thread_id = topic_id if config.use_forum_topics else None
+        await send_html_with_fallback(
+            self._gateway,
             config.operator_chat_id,
-            format_user_message(text, escalation_id=escalation_id),
-            # В едином чате ``topic_id`` — id карточки, а не ``message_thread_id``.
-            thread_id=topic_id if config.use_forum_topics else None,
+            html_message=format_user_message(text, escalation_id=escalation_id, html_text=html_text),
+            plain_message=format_user_message(text, escalation_id=escalation_id),
+            thread_id=thread_id,
+            log_context={
+                "service_code": self._service_code,
+                "session_id": session_id,
+                "escalation_id": escalation_id,
+                "thread_id": thread_id,
+                "direction": "user_to_operator",
+            },
         )
         if session_id is not None:
             # Сообщения, отправленные в обход /run, в историю ядра пишем сами.
