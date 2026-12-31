@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import logging
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, cast
@@ -16,10 +16,23 @@ from fastapi import Path as PathParam
 from fastapi.responses import FileResponse, JSONResponse, Response
 
 from ai_runner_client.escalation_timeout import EscalationTimer
+from ai_runner_client.scenario_engine import (
+    EscalateAction,
+    ScenarioEngine,
+    ScenarioStepResult,
+    build_escalation_prompt,
+    filter_menu_buttons,
+)
+from ai_runner_client.scenarios import CachedAgentScenario, InputNode, MenuNode
 from ai_runner_client.session_messages import escalation_correlation_id
 from web_chat_widget.bridges.base import OperatorBridge
 from web_chat_widget.connection_manager import ConnectionManager
-from web_chat_widget.payloads import escalation_state_payload, message_payload, notice_payload
+from web_chat_widget.payloads import (
+    escalation_state_payload,
+    message_payload,
+    notice_payload,
+    scenario_payload,
+)
 from web_chat_widget.ports import AgentRunner, ConfigProvider, ScenarioProvider, SessionMessages
 from web_chat_widget.release import SessionReleaser
 from web_chat_widget.repository import ChatRepository, SessionSnapshot
@@ -51,6 +64,7 @@ class WidgetServices:
     timer: EscalationTimer | None = None
     messages: SessionMessages | None = None
     scenarios: ScenarioProvider | None = None
+    scenario_engine: ScenarioEngine = field(default_factory=ScenarioEngine)
 
     def current_config(self) -> WebWidgetConfig:
         """Актуальный конфиг; значения по умолчанию, пока ``ai-runner`` не ответил."""
@@ -279,10 +293,27 @@ async def chat(
 
     try:
         await _send_history(websocket, services.repository, session, config, services.config.is_active)
+        if not session.is_escalated:
+            await _start_scenario(services, session)
         while True:
             payload = await _receive(websocket)
-            if payload.get("type") == "cancel_escalation":
+            frame_type = payload.get("type")
+            if frame_type == "cancel_escalation":
                 await _handle_cancel_escalation(services, session_id)
+                continue
+            if frame_type == "scenario_button":
+                await _handle_scenario_button(services, session_id, payload)
+                continue
+            if frame_type == "scenario_input":
+                text = _extract_text(payload)
+                if text is not None:
+                    await _handle_scenario_input(services, session_id, text)
+                continue
+            if frame_type == "scenario_cancel":
+                await _handle_scenario_cancel(services, session_id)
+                continue
+            if frame_type == "scenario_menu":
+                await _handle_scenario_menu(services, session_id)
                 continue
             text = _extract_text(payload)
             if text is None:
@@ -356,6 +387,249 @@ async def _handle_cancel_escalation(services: WidgetServices, session_id: str) -
     await services.releaser.release(session_id, "user_cancel")
 
 
+def _scenario_for_session(
+    services: WidgetServices,
+    session: SessionSnapshot,
+    config: WebWidgetConfig,
+) -> CachedAgentScenario | None:
+    """Сценарий агента сессии синхронно из памяти (без сетевых запросов)."""
+    if services.scenarios is None:
+        return None
+    agent_id = session.agent_id if session.agent_id is not None else config.default_agent_id
+    if agent_id is None:
+        return None
+    return services.scenarios.get(agent_id)
+
+
+async def _send_scenario_result(
+    services: WidgetServices,
+    session: SessionSnapshot,
+    cached: CachedAgentScenario | None,
+    result: ScenarioStepResult,
+) -> None:
+    """Сохраняет состояние сценария, отправляет UI-кадр и обрабатывает терминальное действие."""
+    if result.state is not None:
+        await services.repository.set_scenario_state(session.session_id, result.state)
+    elif session.scenario_state is not None:
+        await services.repository.set_scenario_state(session.session_id, None)
+    payload = scenario_payload(result, cached=cached, has_scenario=cached is not None)
+    await services.connections.send(session.session_id, payload)
+    if isinstance(result.terminal_action, EscalateAction):
+        await _escalate_from_scenario(services, session, result.terminal_action)
+
+
+async def _start_scenario(services: WidgetServices, session: SessionSnapshot) -> bool:
+    """Запускает YAML-сценарий агента, если он настроен (``True`` — запущен)."""
+    config = services.current_config()
+    cached = _scenario_for_session(services, session, config)
+    if cached is None:
+        return False
+    result = services.scenario_engine.start(cached, channel="web", supported_flows=set())
+    await _send_scenario_result(services, session, cached, result)
+    return True
+
+
+async def _handle_scenario_button(
+    services: WidgetServices,
+    session_id: str,
+    payload: dict[str, Any],
+) -> None:
+    """Клик по кнопке сценарного меню виджета (``button_id`` + ``step_seq``)."""
+    button_id = payload.get("button_id")
+    step_seq = payload.get("step_seq")
+    if not isinstance(button_id, str) or not isinstance(step_seq, int):
+        return
+    session = await services.repository.get_session(session_id)
+    if session is None:
+        return
+    if session.is_escalated:
+        await services.connections.send(session_id, notice_payload("Диалог ведёт оператор.", level="info"))
+        return
+    config = services.current_config()
+    cached = _scenario_for_session(services, session, config)
+    state = session.scenario_state
+    if cached is None or state is None:
+        await services.connections.send(
+            session_id,
+            notice_payload("Меню устарело. Откройте меню заново.", level="info"),
+        )
+        return
+    if step_seq != state.step_seq:
+        await services.connections.send(
+            session_id,
+            notice_payload("Меню обновилось, выберите актуальный вариант.", level="info"),
+        )
+        return
+    node = cached.scenario.nodes.get(state.current_node_id)
+    if not isinstance(node, MenuNode):
+        await services.connections.send(
+            session_id,
+            notice_payload("Меню устарело. Откройте меню заново.", level="info"),
+        )
+        return
+    visible_ids = {button.id for button in filter_menu_buttons(node, "web")}
+    if button_id not in visible_ids:
+        await services.connections.send(
+            session_id,
+            notice_payload("Меню обновилось, выберите актуальный вариант.", level="info"),
+        )
+        return
+    result = services.scenario_engine.on_button_click(
+        cached,
+        state,
+        button_id,
+        channel="web",
+        supported_flows=set(),
+    )
+    await _send_scenario_result(services, session, cached, result)
+
+
+async def _handle_scenario_input(services: WidgetServices, session_id: str, text: str) -> None:
+    """Ввод значения для узла ``input`` активного сценария."""
+    session = await services.repository.get_session(session_id)
+    if session is None:
+        return
+    if session.is_escalated:
+        await _handle_user_message(services, session_id, text)
+        return
+    config = services.current_config()
+    cached = _scenario_for_session(services, session, config)
+    state = session.scenario_state
+    if cached is None or state is None:
+        await _handle_user_message(services, session_id, text)
+        return
+    node = cached.scenario.nodes.get(state.current_node_id)
+    if not isinstance(node, InputNode):
+        await services.connections.send(session_id, notice_payload("Сейчас ввод не ожидается.", level="info"))
+        return
+    result = services.scenario_engine.on_input(
+        cached,
+        state,
+        text,
+        channel="web",
+        supported_flows=set(),
+    )
+    await _send_scenario_result(services, session, cached, result)
+
+
+async def _handle_scenario_cancel(services: WidgetServices, session_id: str) -> None:
+    """Отмена ввода в активном сценарии."""
+    session = await services.repository.get_session(session_id)
+    if session is None or session.is_escalated:
+        return
+    config = services.current_config()
+    cached = _scenario_for_session(services, session, config)
+    state = session.scenario_state
+    if cached is None or state is None:
+        return
+    result = services.scenario_engine.on_cancel(
+        cached,
+        state,
+        channel="web",
+        supported_flows=set(),
+    )
+    await _send_scenario_result(services, session, cached, result)
+
+
+async def _handle_scenario_menu(services: WidgetServices, session_id: str) -> None:
+    """Возврат в главное меню сценария по кнопке «Меню»."""
+    session = await services.repository.get_session(session_id)
+    if session is None:
+        return
+    if session.is_escalated:
+        await services.connections.send(session_id, notice_payload("Диалог ведёт оператор.", level="info"))
+        return
+    config = services.current_config()
+    cached = _scenario_for_session(services, session, config)
+    if cached is None:
+        await services.connections.send(
+            session_id,
+            notice_payload("У ассистента нет меню. Задайте вопрос в чате.", level="info"),
+        )
+        return
+    result = services.scenario_engine.start(cached, channel="web", supported_flows=set())
+    await _send_scenario_result(services, session, cached, result)
+
+
+async def _escalate_from_scenario(
+    services: WidgetServices,
+    session: SessionSnapshot,
+    action: EscalateAction,
+) -> None:
+    """Инициация эскалации из терминального действия сценария.
+
+    В ``ai-runner`` пока нет отдельного HTTP-эндпоинта создания эскалации от
+    клиента, поэтому причина/срочность/поля передаются в штатный ``run_agent``,
+    а перевод сессии в ``ESCALATED`` выполняет ветка ``RunResponse.escalated``.
+    """
+    config = services.current_config()
+    agent_id = session.agent_id if session.agent_id is not None else config.default_agent_id
+    if agent_id is None:
+        logger.error(
+            "default_agent_id is not configured for scenario escalation",
+            extra={"session_id": session.session_id, "service_code": services.service_code},
+        )
+        await services.connections.send(
+            session.session_id,
+            notice_payload(config.error_fallback_message, level="error"),
+        )
+        return
+    prompt = build_escalation_prompt(action)
+    client_context: dict[str, Any] = {
+        "channel": "web",
+        "service_code": services.service_code,
+        "page_url": session.page_url,
+        "full_name": session.visitor_name,
+    }
+    try:
+        response = await services.ai_runner.run_agent(
+            agent_id,
+            prompt,
+            session.session_id,
+            client_context=client_context,
+        )
+    except httpx.HTTPError:
+        logger.exception(
+            "ai-runner scenario escalation run failed",
+            extra={"session_id": session.session_id, "service_code": services.service_code},
+        )
+        await services.connections.send(
+            session.session_id,
+            notice_payload(config.error_fallback_message, level="error"),
+        )
+        return
+    if response.output:
+        saved = await services.repository.add_message(
+            session.session_id,
+            role="assistant",
+            content=response.output,
+        )
+        await services.connections.send(session.session_id, message_payload(saved))
+    if response.escalated:
+        await services.repository.set_escalated(session.session_id, is_escalated=True)
+        logger.info(
+            "session escalated by scenario",
+            extra={
+                "session_id": session.session_id,
+                "agent": response.agent,
+                "service_code": services.service_code,
+            },
+        )
+        await services.connections.send(
+            session.session_id,
+            notice_payload(config.escalation_user_notice, level="info"),
+        )
+        await services.connections.send(session.session_id, escalation_state_payload(True))
+        return
+    # TODO(ai-runners): заменить на POST /api/v1/sessions/{session_id}/escalate,
+    # когда ядро предоставит HTTP-метод создания эскалации от клиента.
+    logger.warning(
+        "scenario escalation fallback did not escalate session in ai-runner",
+        extra={"session_id": session.session_id, "service_code": services.service_code},
+    )
+    await services.connections.send(session.session_id, notice_payload(config.error_fallback_message, level="error"))
+
+
 async def _send_history(
     websocket: WebSocket,
     repository: ChatRepository,
@@ -400,6 +674,28 @@ async def _handle_user_message(services: WidgetServices, session_id: str, text: 
     if session.is_escalated:
         await _forward_to_operator(services, session, text, sender_name)
         return
+
+    if session.scenario_state is not None:
+        cached = _scenario_for_session(services, session, config)
+        if cached is None:
+            await services.repository.set_scenario_state(session_id, None)
+        else:
+            node = cached.scenario.nodes.get(session.scenario_state.current_node_id)
+            if isinstance(node, InputNode):
+                result = services.scenario_engine.on_input(
+                    cached,
+                    session.scenario_state,
+                    text,
+                    channel="web",
+                    supported_flows=set(),
+                )
+                await _send_scenario_result(services, session, cached, result)
+                return
+            await services.connections.send(
+                session_id,
+                notice_payload("Пожалуйста, выберите пункт меню.", level="info"),
+            )
+            return
 
     if not services.config.is_active:
         await services.connections.send(session_id, notice_payload(config.maintenance_message, level="warning"))

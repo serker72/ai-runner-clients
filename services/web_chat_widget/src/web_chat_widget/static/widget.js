@@ -82,26 +82,59 @@
     "  border: 1px solid #d1d5db; border-radius: 10px; outline: none;",
     "}",
     ".composer textarea:disabled { background: #f3f4f6; }",
+    ".composer .scenario-input {",
+    "  flex: 1; padding: 9px 11px; font-size: 14px; color: #111827;",
+    "  border: 1px solid #d1d5db; border-radius: 10px; outline: none;",
+    "}",
     ".composer button {",
     "  border: none; border-radius: 10px; padding: 0 16px; cursor: pointer; color: #fff;",
     "  background: var(--accent, #2563eb); font-size: 14px; font-weight: 600;",
     "}",
     ".composer button:disabled { opacity: .5; cursor: not-allowed; }",
+    ".header button.menu-btn {",
+    "  font-size: 12px; font-weight: 600; padding: 4px 8px; border: 1px solid rgba(255, 255, 255, .55);",
+    "  border-radius: 8px; background: transparent; color: inherit;",
+    "}",
+    ".scenario-menu { padding: 0 14px 8px; display: flex; flex-wrap: wrap; gap: 8px; }",
+    ".scenario-menu[hidden] { display: none; }",
+    ".scenario-menu.layout-chips { flex-direction: row; flex-wrap: wrap; }",
+    ".scenario-menu.layout-buttons { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }",
+    ".scenario-menu.layout-list { flex-direction: column; }",
+    ".scenario-btn {",
+    "  border: 1px solid var(--accent, #2563eb); background: #fff; color: var(--accent, #2563eb);",
+    "  border-radius: 16px; padding: 7px 12px; font-size: 13px; cursor: pointer;",
+    "  text-align: center; text-decoration: none; font-family: inherit;",
+    "}",
+    ".scenario-menu.layout-buttons .scenario-btn { border-radius: 10px; padding: 10px; width: 100%; }",
+    ".scenario-menu.layout-list .scenario-btn { border-radius: 10px; text-align: left; padding: 10px 12px; }",
+    ".scenario-btn:disabled { opacity: .5; cursor: not-allowed; }",
+    ".input-actions { padding: 0 12px 8px; }",
+    ".input-actions[hidden] { display: none; }",
+    ".input-cancel {",
+    "  border: none; border-radius: 8px; padding: 6px 10px; cursor: pointer;",
+    "  background: #f3f4f6; color: #374151; font-size: 12px; font-weight: 600;",
+    "}",
     "</style>",
     '<button class="launcher" type="button" aria-label="Открыть чат">💬</button>',
     '<section class="panel" hidden>',
     '  <div class="header"><span class="title">Онлайн-консультант</span>',
     '    <span class="actions">',
+    '      <button class="menu-btn" type="button" hidden>Меню</button>',
     '      <button class="reset" type="button" aria-label="Начать новый диалог" title="Начать новый диалог">↺</button>',
     '      <button class="close" type="button" aria-label="Закрыть чат">×</button></span></div>',
     '  <div class="messages" role="log" aria-live="polite"></div>',
+    '  <div class="scenario-menu" hidden></div>',
     '  <div class="esc-bar" hidden>',
     '    <span class="esc-text">Подключаю оператора…</span>',
     '    <button class="esc-cancel" type="button">Отменить и вернуться к ассистенту</button>',
     "  </div>",
+    '  <div class="input-actions" hidden>',
+    '    <button class="input-cancel" type="button">Отмена</button>',
+    "  </div>",
     '  <div class="status"></div>',
     '  <form class="composer">',
     '    <textarea rows="1" placeholder="Введите сообщение…" aria-label="Сообщение"></textarea>',
+    '    <input class="scenario-input" type="text" placeholder="Введите значение…" aria-label="Значение" hidden>',
     '    <button type="submit">Отправить</button>',
     "  </form>",
     "</section>",
@@ -120,6 +153,13 @@
   var submitButton = form.querySelector("button");
   var closeButton = shadow.querySelector(".close");
   var resetButton = shadow.querySelector(".reset");
+  var menuButton = shadow.querySelector(".menu-btn");
+  var scenarioMenuEl = shadow.querySelector(".scenario-menu");
+  var scenarioInput = shadow.querySelector(".scenario-input");
+  var inputActions = shadow.querySelector(".input-actions");
+  var inputCancelButton = shadow.querySelector(".input-cancel");
+  var scenarioInputStep = null;
+  var scenarioHas = false;
 
   function storageRead(key) {
     try {
@@ -188,6 +228,10 @@
     sessionId();
     messagesEl.replaceChildren();
     welcomeShown = false;
+    scenarioHas = false;
+    clearScenarioMenu();
+    setScenarioInput(null);
+    updateMenuButton();
     setEscalated(false);
     if (config) {
       showWelcome();
@@ -221,6 +265,86 @@
     escalated = Boolean(value);
     escalationBar.hidden = !escalated;
     cancelEscalationButton.hidden = !(escalated && config && config.allow_user_cancel_escalation);
+    updateMenuButton();
+  }
+
+  function updateMenuButton() {
+    menuButton.hidden = !(scenarioHas && !escalated);
+  }
+
+  function clearScenarioMenu() {
+    scenarioMenuEl.replaceChildren();
+    scenarioMenuEl.hidden = true;
+    scenarioMenuEl.className = "scenario-menu";
+  }
+
+  function disableScenarioMenu() {
+    Array.prototype.forEach.call(scenarioMenuEl.querySelectorAll("button, a"), function (element) {
+      if (element.tagName === "BUTTON") {
+        element.disabled = true;
+      } else {
+        element.style.pointerEvents = "none";
+      }
+    });
+  }
+
+  function setScenarioInput(step) {
+    scenarioInputStep = step || null;
+    if (!scenarioInputStep) {
+      scenarioInput.hidden = true;
+      scenarioInput.type = "text";
+      input.hidden = false;
+      inputActions.hidden = true;
+      return;
+    }
+    var typeMap = { phone: "tel", email: "email", date: "date", number: "number", text: "text" };
+    scenarioInput.type = typeMap[scenarioInputStep.input_type] || "text";
+    scenarioInput.value = "";
+    scenarioInput.hidden = false;
+    input.hidden = true;
+    inputActions.hidden = !scenarioInputStep.can_cancel;
+  }
+
+  function renderScenarioMenu(menu) {
+    clearScenarioMenu();
+    if (!menu || !menu.buttons || !menu.buttons.length) {
+      return;
+    }
+    var layout = menu.layout === "buttons" || menu.layout === "list" ? menu.layout : "chips";
+    scenarioMenuEl.className = "scenario-menu layout-" + layout;
+    scenarioMenuEl.hidden = false;
+    menu.buttons.forEach(function (button) {
+      if (
+        button.kind === "open_url" &&
+        typeof button.url === "string" &&
+        /^https?:\/\//i.test(button.url)
+      ) {
+        var link = document.createElement("a");
+        link.className = "scenario-btn";
+        link.href = button.url;
+        link.target = button.target === "_self" ? "_self" : "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = button.text || "";
+        scenarioMenuEl.appendChild(link);
+        return;
+      }
+      var element = document.createElement("button");
+      element.type = "button";
+      element.className = "scenario-btn";
+      element.textContent = button.text || "";
+      element.addEventListener("click", function () {
+        if (!socket || socket.readyState !== WebSocket.OPEN) {
+          setStatus("Нет соединения, подождите…");
+          return;
+        }
+        disableScenarioMenu();
+        addBubble("user", button.text || "");
+        socket.send(
+          JSON.stringify({ type: "scenario_button", button_id: button.id, step_seq: menu.step_seq })
+        );
+      });
+      scenarioMenuEl.appendChild(element);
+    });
   }
 
   function scrollToBottom() {
@@ -279,6 +403,22 @@
     }
     if (frame.type === "notice") {
       addBubble("system", frame.content, {});
+      return;
+    }
+    if (frame.type === "scenario") {
+      scenarioHas = Boolean(frame.has_scenario);
+      updateMenuButton();
+      (frame.messages || []).forEach(function (item) {
+        addBubble("assistant", item.text, {});
+      });
+      if (frame.mode === "scenario") {
+        renderScenarioMenu(frame.menu);
+        setScenarioInput(frame.input);
+      } else {
+        clearScenarioMenu();
+        setScenarioInput(null);
+      }
+      scrollToBottom();
     }
   }
 
@@ -292,6 +432,7 @@
 
   function setComposerEnabled(enabled) {
     input.disabled = !enabled;
+    scenarioInput.disabled = !enabled;
     submitButton.disabled = !enabled;
   }
 
@@ -397,7 +538,8 @@
 
   form.addEventListener("submit", function (event) {
     event.preventDefault();
-    var text = input.value.trim();
+    var activeField = scenarioInputStep ? scenarioInput : input;
+    var text = activeField.value.trim();
     if (!text) {
       return;
     }
@@ -405,9 +547,14 @@
       setStatus("Нет соединения, подождите…");
       return;
     }
-    socket.send(JSON.stringify({ type: "message", text: text }));
-    input.value = "";
-    input.focus();
+    if (scenarioInputStep) {
+      addBubble("user", text);
+      socket.send(JSON.stringify({ type: "scenario_input", text: text }));
+    } else {
+      socket.send(JSON.stringify({ type: "message", text: text }));
+    }
+    activeField.value = "";
+    activeField.focus();
   });
 
   input.addEventListener("keydown", function (event) {
@@ -417,9 +564,34 @@
     }
   });
 
+  scenarioInput.addEventListener("keydown", function (event) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      form.requestSubmit ? form.requestSubmit() : form.dispatchEvent(new Event("submit", { cancelable: true }));
+    }
+  });
+
   launcher.addEventListener("click", openPanel);
   closeButton.addEventListener("click", closePanel);
   resetButton.addEventListener("click", resetSession);
+
+  menuButton.addEventListener("click", function () {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      setStatus("Нет соединения, подождите…");
+      return;
+    }
+    clearScenarioMenu();
+    setScenarioInput(null);
+    socket.send(JSON.stringify({ type: "scenario_menu" }));
+  });
+
+  inputCancelButton.addEventListener("click", function () {
+    if (!socket || socket.readyState !== WebSocket.OPEN) {
+      setStatus("Нет соединения, подождите…");
+      return;
+    }
+    socket.send(JSON.stringify({ type: "scenario_cancel" }));
+  });
 
   cancelEscalationButton.addEventListener("click", function () {
     if (!socket || socket.readyState !== WebSocket.OPEN) {

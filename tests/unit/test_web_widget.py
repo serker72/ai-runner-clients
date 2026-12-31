@@ -31,6 +31,7 @@ from starlette.websockets import WebSocketDisconnect, WebSocketState
 
 from ai_runner_client.escalation_release import EscalationReleaseOutcome
 from ai_runner_client.escalation_timeout import EscalationTimeoutMessage, TimeoutSessionState
+from ai_runner_client.scenarios import AgentScenarioDefinition, CachedAgentScenario
 from ai_runner_client.schemas import EscalationEvent, RunResponse, SessionStatusResponse
 from ai_runner_client.session_messages import ESCALATION_EVENT_TEXT, SessionMessageRecorder, release_event_text
 from web_chat_widget.bridges import (
@@ -109,6 +110,7 @@ class FakeChatRepository:
             "escalation_expires_at": None,
             "operator_replied_at": None,
             "last_activity_at": None,
+            "scenario_state": None,
         }
         payload.update(overrides)
         snapshot = SessionSnapshot(**payload)
@@ -190,6 +192,9 @@ class FakeChatRepository:
 
     async def set_escalated(self, session_id: str, *, is_escalated: bool) -> None:
         self._replace(session_id, is_escalated=is_escalated)
+
+    async def set_scenario_state(self, session_id: str, state: Any) -> None:
+        self._replace(session_id, scenario_state=state)
 
     async def mark_escalated(
         self,
@@ -538,6 +543,7 @@ def make_services(
     releaser: Any = None,
     config_version: int = 3,
     messages: SessionMessageRecorder | None = None,
+    scenarios: Any = None,
 ) -> WidgetServices:
     repository = repository or FakeChatRepository()
     ai_runner = ai_runner or FakeAgentRunner()
@@ -551,6 +557,7 @@ def make_services(
         bridge=bridge,  # type: ignore[arg-type]
         connections=connections,
         service_code=SERVICE_CODE,
+        scenarios=scenarios,
         releaser=releaser
         or make_releaser(
             config=config,
@@ -2409,3 +2416,363 @@ async def test_reconnect_with_same_session_id_reuses_existing_session() -> None:
     assert [call["session_id"] for call in ai_runner.run_calls] == [SESSION_ID, SESSION_ID]
     # Сессия подхвачена из query-параметра клиента, а не сгенерирована сервером.
     assert second.payloads("history")[0]["session_id"] == SESSION_ID
+
+
+# --- YAML-сценарии: жизненный цикл в WebSocket ------------------------------
+
+
+class FakeScenarioProvider:
+    """In-memory провайдер сценариев: ``get(agent_id)`` без сетевых запросов."""
+
+    def __init__(self, mapping: dict[int, CachedAgentScenario]) -> None:
+        self.mapping = mapping
+        self.calls: list[int] = []
+
+    def get(self, agent_id: int) -> CachedAgentScenario | None:
+        self.calls.append(agent_id)
+        return self.mapping.get(agent_id)
+
+
+def make_cached_scenario(definition: dict[str, Any], *, agent_id: int = AGENT_ID) -> CachedAgentScenario:
+    return CachedAgentScenario(
+        agent_id=agent_id,
+        schema_version=1,
+        content_hash="hash-web",
+        updated_at=NOW,
+        scenario=AgentScenarioDefinition.model_validate(definition),
+    )
+
+
+def web_menu_scenario() -> dict[str, Any]:
+    return {
+        "version": 1,
+        "entry": "root",
+        "nodes": {
+            "root": {
+                "type": "menu",
+                "text": "Главное меню",
+                "buttons": [
+                    {"id": "book", "text": "Записаться", "next": "ask_phone"},
+                    {"id": "ask", "text": "Задать вопрос", "action": "start_ai_chat"},
+                    {"id": "site", "text": "Сайт", "action": "open_url", "url": "https://example.com"},
+                ],
+            },
+            "ask_phone": {
+                "type": "input",
+                "text": "Введите телефон",
+                "input_type": "phone",
+                "save_as": "client_phone",
+                "next": "confirm",
+                "cancel_next": "root",
+            },
+            "confirm": {
+                "type": "message",
+                "text": "Спасибо, {client_phone}!",
+                "action": "start_ai_chat",
+            },
+        },
+    }
+
+
+def make_scenario_services(
+    scenario: dict[str, Any] | None = None,
+    *,
+    repository: FakeChatRepository | None = None,
+    ai_runner: FakeAgentRunner | None = None,
+) -> tuple[WidgetServices, FakeChatRepository, FakeAgentRunner]:
+    repository = repository or FakeChatRepository()
+    ai_runner = ai_runner or FakeAgentRunner()
+    provider = FakeScenarioProvider(
+        {AGENT_ID: make_cached_scenario(scenario if scenario is not None else web_menu_scenario())}
+    )
+    services = make_services(
+        repository=repository,
+        ai_runner=ai_runner,
+        scenarios=provider,
+    )
+    return services, repository, ai_runner
+
+
+async def test_websocket_starts_scenario_on_connect() -> None:
+    services, repository, ai_runner = make_scenario_services()
+    repository.add_session()
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID},
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    frames = socket.payloads("scenario")
+    assert len(frames) == 1
+    frame = frames[0]
+    assert frame["mode"] == "scenario"
+    assert frame["has_scenario"] is True
+    assert frame["messages"] == [{"role": "assistant", "text": "Главное меню"}]
+    assert frame["menu"]["step_seq"] == 1
+    assert frame["menu"]["layout"] == "chips"
+    assert [button["id"] for button in frame["menu"]["buttons"]] == ["book", "ask", "site"]
+    assert frame["menu"]["buttons"][2]["url"] == "https://example.com/"
+    assert frame["input"] is None
+    assert ai_runner.run_calls == []
+    state = repository.sessions[SESSION_ID].scenario_state
+    assert state is not None
+    assert state.current_node_id == "root"
+
+
+async def test_websocket_without_scenario_sends_no_scenario_frame() -> None:
+    repository = FakeChatRepository()
+    repository.add_session()
+    services = make_services(repository=repository)
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID},
+        incoming=[{"type": "scenario_menu"}],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert socket.payloads("scenario") == []
+    notices = socket.payloads("notice")
+    assert [notice["content"] for notice in notices] == ["У ассистента нет меню. Задайте вопрос в чате."]
+
+
+async def test_scenario_button_input_error_and_success() -> None:
+    services, repository, ai_runner = make_scenario_services()
+    repository.add_session()
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID},
+        incoming=[
+            {"type": "scenario_button", "step_seq": 1, "button_id": "book"},
+            {"type": "scenario_input", "text": "123"},
+            {"type": "scenario_input", "text": "+79991234567"},
+        ],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    frames = socket.payloads("scenario")
+    # start -> input -> input error -> success
+    assert len(frames) == 4
+    input_frame = frames[1]
+    assert input_frame["mode"] == "scenario"
+    assert input_frame["input"]["input_type"] == "phone"
+    assert input_frame["input"]["can_cancel"] is True
+    assert input_frame["menu"] is None
+
+    error_frame = frames[2]
+    assert error_frame["mode"] == "scenario"
+    assert error_frame["input"]["step_seq"] == input_frame["input"]["step_seq"]
+    assert error_frame["messages"][-1]["text"] == "Введите корректный номер телефона."
+
+    success_frame = frames[3]
+    assert success_frame["mode"] == "ai_chat"
+    assert success_frame["menu"] is None
+    assert success_frame["input"] is None
+    assert success_frame["messages"] == [{"role": "assistant", "text": "Спасибо, +79991234567!"}]
+    assert repository.sessions[SESSION_ID].scenario_state is None
+    assert ai_runner.run_calls == []
+
+
+async def test_scenario_cancel_returns_to_menu() -> None:
+    definition = {
+        "version": 1,
+        "entry": "ask",
+        "nodes": {
+            "ask": {
+                "type": "input",
+                "text": "Введите имя",
+                "save_as": "name",
+                "next": "done",
+                "cancel_next": "root",
+            },
+            "done": {"type": "message", "text": "Готово", "action": "start_ai_chat"},
+            "root": {
+                "type": "menu",
+                "text": "Меню",
+                "buttons": [{"id": "a", "text": "A", "action": "start_ai_chat"}],
+            },
+        },
+    }
+    services, repository, _ = make_scenario_services(definition)
+    repository.add_session()
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID},
+        incoming=[{"type": "scenario_cancel"}],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    frames = socket.payloads("scenario")
+    assert len(frames) == 2
+    assert frames[1]["menu"]["buttons"][0]["id"] == "a"
+    state = repository.sessions[SESSION_ID].scenario_state
+    assert state is not None
+    assert state.current_node_id == "root"
+
+
+async def test_scenario_start_ai_chat_clears_state_and_next_message_calls_agent() -> None:
+    services, repository, ai_runner = make_scenario_services()
+    repository.add_session()
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID},
+        incoming=[
+            {"type": "scenario_button", "step_seq": 1, "button_id": "ask"},
+            {"type": "message", "text": "Вопрос ассистенту"},
+        ],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    frames = socket.payloads("scenario")
+    assert len(frames) == 2
+    assert frames[1]["mode"] == "ai_chat"
+    assert frames[1]["messages"] == [{"role": "assistant", "text": "Задайте ваш вопрос, я постараюсь помочь."}]
+    assert repository.sessions[SESSION_ID].scenario_state is None
+    assert [call["prompt"] for call in ai_runner.run_calls] == ["Вопрос ассистенту"]
+
+
+async def test_scenario_menu_frame_restarts_menu() -> None:
+    services, repository, _ = make_scenario_services()
+    repository.add_session()
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID},
+        incoming=[
+            {"type": "scenario_button", "step_seq": 1, "button_id": "book"},
+            {"type": "scenario_menu"},
+        ],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    frames = socket.payloads("scenario")
+    assert len(frames) == 3
+    assert frames[2]["menu"]["step_seq"] == 1
+    assert [button["id"] for button in frames[2]["menu"]["buttons"]] == ["book", "ask", "site"]
+    state = repository.sessions[SESSION_ID].scenario_state
+    assert state is not None
+    assert state.current_node_id == "root"
+
+
+async def test_scenario_stale_step_seq_and_unknown_button_send_notice() -> None:
+    services, repository, _ = make_scenario_services()
+    repository.add_session()
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID},
+        incoming=[
+            {"type": "scenario_button", "step_seq": 99, "button_id": "book"},
+            {"type": "scenario_button", "step_seq": 1, "button_id": "unknown"},
+        ],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    notices = socket.payloads("notice")
+    assert [notice["content"] for notice in notices] == [
+        "Меню обновилось, выберите актуальный вариант.",
+        "Меню обновилось, выберите актуальный вариант.",
+    ]
+    state = repository.sessions[SESSION_ID].scenario_state
+    assert state is not None
+    assert state.current_node_id == "root"
+    assert state.step_seq == 1
+
+
+async def test_scenario_ignored_when_escalated() -> None:
+    services, repository, ai_runner = make_scenario_services()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID},
+        incoming=[
+            {"type": "scenario_button", "step_seq": 1, "button_id": "book"},
+            {"type": "scenario_menu"},
+        ],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert socket.payloads("scenario") == []
+    notices = socket.payloads("notice")
+    assert [notice["content"] for notice in notices] == ["Диалог ведёт оператор.", "Диалог ведёт оператор."]
+    assert ai_runner.run_calls == []
+
+
+async def test_scenario_plain_message_routed_to_active_input() -> None:
+    services, repository, ai_runner = make_scenario_services()
+    repository.add_session()
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID},
+        incoming=[
+            {"type": "scenario_button", "step_seq": 1, "button_id": "book"},
+            {"type": "message", "text": "+79991234567"},
+        ],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    frames = socket.payloads("scenario")
+    assert frames[-1]["mode"] == "ai_chat"
+    assert frames[-1]["messages"] == [{"role": "assistant", "text": "Спасибо, +79991234567!"}]
+    assert ai_runner.run_calls == []
+    # Сообщение пользователя сохранено в истории и отражено кадром message.
+    assert repository.contents() == ["+79991234567"]
+
+
+async def test_scenario_escalate_action_calls_runner_and_escalates() -> None:
+    definition = {
+        "version": 1,
+        "entry": "root",
+        "nodes": {
+            "root": {
+                "type": "menu",
+                "text": "Меню",
+                "buttons": [
+                    {
+                        "id": "op",
+                        "text": "Оператор",
+                        "action": "escalate",
+                        "reason": "Нужна помощь",
+                        "urgency": "high",
+                    }
+                ],
+            }
+        },
+    }
+    ai_runner = FakeAgentRunner(
+        RunResponse(agent="Dental Support", output="Подключаю оператора", session_status="active", escalated=True)
+    )
+    services, repository, ai_runner = make_scenario_services(definition, ai_runner=ai_runner)
+    repository.add_session()
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID},
+        incoming=[{"type": "scenario_button", "step_seq": 1, "button_id": "op"}],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert len(ai_runner.run_calls) == 1
+    prompt = ai_runner.run_calls[0]["prompt"]
+    assert "Нужна помощь" in prompt
+    assert "high" in prompt
+    assert repository.sessions[SESSION_ID].scenario_state is None
+    assert repository.sessions[SESSION_ID].is_escalated is True
+    escalation_states = socket.payloads("escalation_state")
+    assert escalation_states[-1]["is_escalated"] is True

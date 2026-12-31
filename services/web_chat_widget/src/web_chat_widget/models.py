@@ -53,6 +53,8 @@ class ChatSession(Base):
     operator_replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Время последней активности в эскалации (старт, сообщение посетителя, ответ оператора).
     last_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Сериализованный ``ScenarioState`` активного YAML-сценария (JSON-строка, NULL — AI-чат).
+    scenario_state: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

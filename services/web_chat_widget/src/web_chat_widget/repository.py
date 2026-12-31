@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 from datetime import UTC, datetime, timedelta
 from typing import Literal, Protocol
@@ -12,7 +13,10 @@ from sqlalchemy.sql.dml import Update
 
 from ai_runner_client.escalation_release import EscalationReleaseOutcome
 from ai_runner_client.escalation_timeout import TimeoutSessionState
+from ai_runner_client.scenario_engine import ScenarioState
 from web_chat_widget.models import ChatMessage, ChatSession
+
+logger = logging.getLogger(__name__)
 
 DEFAULT_HISTORY_LIMIT = 50
 
@@ -37,6 +41,8 @@ class SessionSnapshot:
     last_activity_at: datetime | None = None
     # Устойчивая привязка к агенту (``None`` — запись создана до Expand-фазы).
     agent_id: int | None = None
+    # Активное состояние YAML-сценария (``None`` — обычный AI-чат).
+    scenario_state: ScenarioState | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -75,6 +81,17 @@ class ChatSessionStore(Protocol):
     async def touch_activity(self, session_id: str, *, timeout_minutes: int | None) -> datetime | None: ...
 
 
+def parse_scenario_state(raw: str | None) -> ScenarioState | None:
+    """Восстанавливает ``ScenarioState`` из JSON-строки БД (битые данные не роняют диалог)."""
+    if not raw:
+        return None
+    try:
+        return ScenarioState.model_validate_json(raw)
+    except ValueError:
+        logger.warning("invalid scenario_state in session ignored")
+        return None
+
+
 def to_session_snapshot(row: ChatSession) -> SessionSnapshot:
     """Преобразует ORM-строку сессии в снимок."""
     return SessionSnapshot(
@@ -91,6 +108,7 @@ def to_session_snapshot(row: ChatSession) -> SessionSnapshot:
         operator_replied_at=row.operator_replied_at,
         last_activity_at=row.last_activity_at,
         agent_id=row.agent_id,
+        scenario_state=parse_scenario_state(row.scenario_state),
     )
 
 
@@ -267,6 +285,13 @@ class ChatRepository:
         async with self._sessions() as session:
             row = await self._require_session(session, session_id)
             row.is_escalated = is_escalated
+            await session.commit()
+
+    async def set_scenario_state(self, session_id: str, state: ScenarioState | None) -> None:
+        """Сохраняет (или очищает) состояние активного YAML-сценария сессии."""
+        async with self._sessions() as session:
+            row = await self._require_session(session, session_id)
+            row.scenario_state = state.model_dump_json() if state is not None else None
             await session.commit()
 
     async def mark_escalated(
