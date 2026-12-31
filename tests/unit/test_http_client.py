@@ -283,7 +283,7 @@ async def test_save_session_message_raises_on_core_error(
 
     async with client_factory(handler) as client:
         with pytest.raises(httpx.HTTPStatusError):
-            await client.save_session_message("s-unknown", "system", "Диалог переведён на оператора.")
+            await client.save_session_message("s-unknown", "system", "Диалог завершён оператором.")
 
 
 async def test_retries_on_transient_status(client_factory: Callable[..., AiRunnerClient]) -> None:

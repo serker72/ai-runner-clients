@@ -16,9 +16,6 @@ from ai_runner_client.schemas import SessionMessageResponse, SessionMessageRole
 
 logger = logging.getLogger(__name__)
 
-#: Текст служебного события «диалог переведён на оператора».
-ESCALATION_EVENT_TEXT = "Диалог переведён на оператора."
-
 #: Тексты служебных событий завершения ожидания оператора по каждой причине.
 RELEASE_EVENT_TEXTS: dict[str, str] = {
     "operator": "Диалог завершён оператором и возвращён ассистенту.",
@@ -125,7 +122,6 @@ class SessionMessageRecorder:
 
 
 __all__ = [
-    "ESCALATION_EVENT_TEXT",
     "RELEASE_EVENT_TEXTS",
     "TIMEOUT_AFTER_REPLY_EVENT_TEXT",
     "SessionMessageRecorder",

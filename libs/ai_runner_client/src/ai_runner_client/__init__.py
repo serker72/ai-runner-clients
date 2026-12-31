@@ -41,7 +41,6 @@ from ai_runner_client.schemas import (
     SessionStatusResponse,
 )
 from ai_runner_client.session_messages import (
-    ESCALATION_EVENT_TEXT,
     SessionMessageRecorder,
     escalation_correlation_id,
     release_event_text,
@@ -52,7 +51,6 @@ from ai_runner_client.telegram import create_telegram_bot
 __version__ = "0.1.0"
 
 __all__ = [
-    "ESCALATION_EVENT_TEXT",
     "SCENARIO_UPDATED_ROUTING_KEY",
     "AgentScenarioDefinition",
     "AgentScenarioResponse",

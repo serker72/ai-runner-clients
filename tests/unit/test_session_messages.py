@@ -8,7 +8,6 @@ from typing import Any
 import pytest
 
 from ai_runner_client.session_messages import (
-    ESCALATION_EVENT_TEXT,
     SessionMessageRecorder,
     escalation_correlation_id,
     release_event_text,
@@ -59,10 +58,10 @@ async def test_save_system_sends_role_system() -> None:
     core = FakeCore()
     recorder = SessionMessageRecorder(core=core)
 
-    saved = await recorder.save_system("web:widget:1", ESCALATION_EVENT_TEXT)
+    saved = await recorder.save_system("web:widget:1", release_event_text("operator"))
 
     assert saved is True
-    assert core.calls == [("web:widget:1", "system", ESCALATION_EVENT_TEXT, None)]
+    assert core.calls == [("web:widget:1", "system", release_event_text("operator"), None)]
 
 
 async def test_transport_error_is_swallowed_and_logged(caplog: pytest.LogCaptureFixture) -> None:
