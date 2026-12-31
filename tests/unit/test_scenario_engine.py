@@ -15,6 +15,7 @@ from ai_runner_client.scenario_engine import (
     ShowMenuStep,
     ShowMessageStep,
     StartAiChatAction,
+    format_escalation_summary,
     substitute_variables,
 )
 from ai_runner_client.scenarios import AgentScenarioDefinition, CachedAgentScenario
@@ -30,6 +31,21 @@ def make_cached(definition: dict[str, Any], *, agent_id: int = 1, content_hash: 
         updated_at=NOW,
         scenario=AgentScenarioDefinition.model_validate(definition),
     )
+
+
+def test_format_escalation_summary_formats_variables_and_handles_empty() -> None:
+    action = EscalateAction(
+        reason="Нужна помощь",
+        urgency="high",
+        variables={"client_phone": "+79991234567", "client_name": "Иван"},
+    )
+
+    summary = format_escalation_summary(action)
+
+    assert "client_phone: +79991234567" in summary
+    assert "client_name: Иван" in summary
+    assert "оператор" not in summary.lower()
+    assert format_escalation_summary(EscalateAction(reason="Нужна помощь")) == ""
 
 
 def menu_scenario() -> dict[str, Any]:

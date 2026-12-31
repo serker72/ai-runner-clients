@@ -232,22 +232,15 @@ def build_escalation_summary(variables: dict[str, str]) -> str:
     return ", ".join(f"{key}: {value}" for key, value in sorted(variables.items()))
 
 
-def build_escalation_prompt(action: EscalateAction) -> str:
-    """Текст запроса к агенту ``ai-runner`` для инициации эскалации из сценария.
+def format_escalation_summary(action: EscalateAction) -> str:
+    """Человекочитаемая сводка собранных в сценарии переменных для оператора.
 
-    В ``ai-runner`` пока нет отдельного HTTP-эндпоинта создания эскалации от
-    клиента, поэтому движок передаёт причину, срочность и собранные поля в
-    штатный ``POST /api/v1/agents/{agent_id}/run`` (см. адаптеры сервисов).
+    Возвращает пустую строку, если переменных нет; иначе — пары ``key: value``.
+    Не содержит инструкций для LLM: эскалация создаётся прямым HTTP-эндпоинтом.
     """
-    parts: list[str] = [
-        "Требуется перевод диалога на оператора.",
-        f"Причина: {action.reason or 'не указана'}.",
-        f"Срочность: {action.urgency}.",
-    ]
-    summary = build_escalation_summary(action.variables)
-    if summary:
-        parts.append(f"Данные клиента: {summary}.")
-    return " ".join(parts)
+    if not action.variables:
+        return ""
+    return build_escalation_summary(action.variables)
 
 
 def _menu_channels(node: MenuNode) -> RenderChannels:
@@ -712,10 +705,10 @@ __all__ = [
     "TelegramRenderOptions",
     "TerminalAction",
     "WebRenderOptions",
-    "build_escalation_prompt",
     "build_escalation_summary",
     "build_rendered_buttons",
     "button_visible_for_channel",
     "filter_menu_buttons",
+    "format_escalation_summary",
     "substitute_variables",
 ]

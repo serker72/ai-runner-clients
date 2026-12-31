@@ -124,6 +124,80 @@ async def test_release_session(client_factory: Callable[..., AiRunnerClient]) ->
     assert response.status == "ACTIVE"
 
 
+async def test_escalate_session_created_returns_response(
+    client_factory: Callable[..., AiRunnerClient],
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["method"] = request.method
+        captured["path"] = request.url.path
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            201,
+            json={
+                "escalation_id": 7,
+                "session_id": "tg:tg_demo:42:17",
+                "agent_id": 17,
+                "status": "ESCALATED",
+                "reason": "Нужна помощь",
+                "urgency": "high",
+                "summary": "client_phone: +79991234567",
+                "created_at": "2026-01-01T12:00:00Z",
+                "already_escalated": False,
+            },
+        )
+
+    async with client_factory(handler) as client:
+        response = await client.escalate_session(
+            "tg:tg_demo:42:17",
+            agent_id=17,
+            reason="Нужна помощь",
+            urgency="high",
+            summary="client_phone: +79991234567",
+        )
+
+    assert captured["method"] == "POST"
+    assert captured["path"] == "/api/v1/sessions/tg:tg_demo:42:17/escalate"
+    assert captured["body"] == {
+        "agent_id": 17,
+        "reason": "Нужна помощь",
+        "urgency": "high",
+        "summary": "client_phone: +79991234567",
+    }
+    assert response.escalation_id == 7
+    assert response.status == "ESCALATED"
+    assert response.already_escalated is False
+
+
+async def test_escalate_session_ok_returns_already_escalated(
+    client_factory: Callable[..., AiRunnerClient],
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        assert request.method == "POST"
+        assert request.url.path == "/api/v1/sessions/s-1/escalate"
+        return httpx.Response(
+            200,
+            json={
+                "escalation_id": 9,
+                "session_id": "s-1",
+                "agent_id": 17,
+                "status": "ESCALATED",
+                "reason": "Повтор",
+                "urgency": "normal",
+                "summary": "",
+                "created_at": "2026-01-01T12:00:00Z",
+                "already_escalated": True,
+            },
+        )
+
+    async with client_factory(handler) as client:
+        response = await client.escalate_session("s-1", agent_id=17, reason="Повтор")
+
+    assert response.escalation_id == 9
+    assert response.already_escalated is True
+
+
 async def test_save_session_message_posts_role_and_content(
     client_factory: Callable[..., AiRunnerClient],
 ) -> None:

@@ -10,6 +10,9 @@ from pydantic import BaseModel, ConfigDict, Field
 #: Роли сообщений, которые клиентские сервисы дописывают в историю сессии.
 SessionMessageRole = Literal["user", "operator", "system"]
 
+#: Допустимые уровни срочности эскалации.
+EscalationUrgency = Literal["low", "normal", "high", "critical"]
+
 
 class RunRequest(BaseModel):
     """Тело запроса ``POST /api/v1/agents/{agent_id}/run``."""
@@ -54,6 +57,29 @@ class SessionMessageResponse(BaseModel):
     content: str
     correlation_id: str | None = None
     created_at: datetime
+
+
+class EscalateSessionRequest(BaseModel):
+    """Тело запроса ``POST /api/v1/sessions/{session_id}/escalate``."""
+
+    agent_id: int
+    reason: str
+    urgency: EscalationUrgency = "normal"
+    summary: str = ""
+
+
+class EscalateSessionResponse(BaseModel):
+    """Ответ ``POST /api/v1/sessions/{session_id}/escalate``."""
+
+    escalation_id: int
+    session_id: str
+    agent_id: int
+    status: str
+    reason: str
+    urgency: str
+    summary: str
+    created_at: datetime
+    already_escalated: bool = False
 
 
 class EscalationEvent(BaseModel):

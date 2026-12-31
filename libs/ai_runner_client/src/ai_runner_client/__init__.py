@@ -31,6 +31,8 @@ from ai_runner_client.scenarios import (
 from ai_runner_client.schemas import (
     ClientConfigResponse,
     ConfigUpdatedEvent,
+    EscalateSessionRequest,
+    EscalateSessionResponse,
     EscalationEvent,
     RunRequest,
     RunResponse,
@@ -62,6 +64,8 @@ __all__ = [
     "ConfigUpdatedEvent",
     "DynamicConfigManager",
     "DynamicScenarioManager",
+    "EscalateSessionRequest",
+    "EscalateSessionResponse",
     "EscalationConsumer",
     "EscalationEvent",
     "EscalationReleaseOutcome",

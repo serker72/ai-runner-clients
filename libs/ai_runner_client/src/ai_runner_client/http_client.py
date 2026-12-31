@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
-from typing import Any, Final
+from typing import Any, Final, cast
 
 import httpx
 from pydantic import BaseModel, SecretStr
@@ -12,6 +12,9 @@ from pydantic import BaseModel, SecretStr
 from ai_runner_client.scenarios import AgentScenarioResponse, ScenarioFetchResult
 from ai_runner_client.schemas import (
     ClientConfigResponse,
+    EscalateSessionRequest,
+    EscalateSessionResponse,
+    EscalationUrgency,
     RunRequest,
     RunResponse,
     SessionMessageResponse,
@@ -132,6 +135,34 @@ class AiRunnerClient:
         """Возвращает сессию от оператора к ИИ."""
         response = await self._request("POST", f"{API_PREFIX}/sessions/{session_id}/release")
         return SessionStatusResponse.model_validate(response.json())
+
+    async def escalate_session(
+        self,
+        session_id: str,
+        *,
+        agent_id: int,
+        reason: str,
+        urgency: str = "normal",
+        summary: str = "",
+    ) -> EscalateSessionResponse:
+        """Создаёт эскалацию сессии на оператора.
+
+        Штатно ядро отвечает ``201 Created``; повторный запрос для уже
+        эскалированной сессии возвращает ``200 OK`` с ``already_escalated=True``.
+        Оба ответа считаются успешными.
+        """
+        payload = EscalateSessionRequest(
+            agent_id=agent_id,
+            reason=reason,
+            urgency=cast(EscalationUrgency, urgency),
+            summary=summary,
+        )
+        response = await self._request(
+            "POST",
+            f"{API_PREFIX}/sessions/{session_id}/escalate",
+            json_body=payload.model_dump(mode="json"),
+        )
+        return EscalateSessionResponse.model_validate(response.json())
 
     async def save_session_message(
         self,
