@@ -25,7 +25,7 @@ from ai_runner_client.scenario_engine import (
 )
 from ai_runner_client.scenarios import CachedAgentScenario, InputNode, MenuNode
 from ai_runner_client.schemas import EscalationEvent
-from ai_runner_client.session_messages import ESCALATION_EVENT_TEXT, escalation_correlation_id
+from ai_runner_client.session_messages import escalation_correlation_id
 from web_chat_widget.bridges.base import OperatorBridge
 from web_chat_widget.connection_manager import ConnectionManager
 from web_chat_widget.payloads import (
@@ -651,12 +651,6 @@ async def _escalate_from_scenario(
             session_id=session.session_id,
             escalation_id=response.escalation_id,
             expected_expires_at=expires_at,
-        )
-    if services.messages is not None:
-        await services.messages.save_system(
-            session.session_id,
-            ESCALATION_EVENT_TEXT,
-            correlation_id=escalation_correlation_id(response.escalation_id),
         )
     logger.info(
         "session escalated by scenario",

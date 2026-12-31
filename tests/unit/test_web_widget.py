@@ -33,7 +33,7 @@ from ai_runner_client.escalation_release import EscalationReleaseOutcome
 from ai_runner_client.escalation_timeout import EscalationTimeoutMessage, TimeoutSessionState
 from ai_runner_client.scenarios import AgentScenarioDefinition, CachedAgentScenario
 from ai_runner_client.schemas import EscalateSessionResponse, EscalationEvent, RunResponse, SessionStatusResponse
-from ai_runner_client.session_messages import ESCALATION_EVENT_TEXT, SessionMessageRecorder, release_event_text
+from ai_runner_client.session_messages import SessionMessageRecorder, release_event_text
 from web_chat_widget.bridges import (
     NoOpBridge,
     OperatorBridge,
@@ -1164,10 +1164,12 @@ async def test_websocket_agent_escalation_marks_session_and_notifies() -> None:
     ai_runner = FakeAgentRunner(
         RunResponse(agent="Dental Support", output="Подключаю оператора", session_status="escalated", escalated=True)
     )
+    messages, core = make_messages()
     services = make_services(
         config=make_config(escalation_user_notice="Подключаю оператора"),
         repository=repository,
         ai_runner=ai_runner,
+        messages=messages,
     )
     socket = FakeWebSocket(
         services=services,
@@ -1180,6 +1182,8 @@ async def test_websocket_agent_escalation_marks_session_and_notifies() -> None:
     assert repository.sessions[SESSION_ID].is_escalated is True
     assert repository.roles() == ["user", "assistant"]
     assert [notice["content"] for notice in socket.payloads("notice")] == ["Подключаю оператора"]
+    # Системное сообщение об эскалации пишет ai-runner, виджет его не дублирует.
+    assert not any(call[1] == "system" for call in core.calls)
 
 
 async def test_websocket_rejects_disallowed_origin() -> None:
@@ -1714,7 +1718,7 @@ async def test_core_message_failure_does_not_block_operator_reply() -> None:
     assert [(item["role"], item["content"]) for item in delivered] == [("operator", "Я на связи")]
 
 
-async def test_escalation_saves_system_event_to_core_history() -> None:
+async def test_escalation_does_not_save_system_event_to_core_history() -> None:
     repository = FakeChatRepository()
     repository.add_session()
     bridge = FakeOperatorBridge(thread_ids=["901"])
@@ -1728,7 +1732,8 @@ async def test_escalation_saves_system_event_to_core_history() -> None:
 
     await handler.on_escalation(make_event(7))
 
-    assert core.calls == [(SESSION_ID, "system", ESCALATION_EVENT_TEXT, "escalation:7")]
+    # Системное сообщение «Диалог переведён на оператора.» пишет сам ai-runner.
+    assert core.calls == []
 
 
 async def test_escalation_duplicate_does_not_repeat_system_event() -> None:
@@ -2515,6 +2520,7 @@ def make_scenario_services(
     *,
     repository: FakeChatRepository | None = None,
     ai_runner: FakeAgentRunner | None = None,
+    messages: SessionMessageRecorder | None = None,
 ) -> tuple[WidgetServices, FakeChatRepository, FakeAgentRunner]:
     repository = repository or FakeChatRepository()
     ai_runner = ai_runner or FakeAgentRunner()
@@ -2525,6 +2531,7 @@ def make_scenario_services(
         repository=repository,
         ai_runner=ai_runner,
         scenarios=provider,
+        messages=messages,
     )
     return services, repository, ai_runner
 
@@ -2790,7 +2797,8 @@ async def test_scenario_escalate_action_calls_escalate_session_and_escalates() -
             }
         },
     }
-    services, repository, ai_runner = make_scenario_services(definition)
+    messages, core = make_messages()
+    services, repository, ai_runner = make_scenario_services(definition, messages=messages)
     repository.add_session()
     socket = FakeWebSocket(
         services=services,
@@ -2811,6 +2819,8 @@ async def test_scenario_escalate_action_calls_escalate_session_and_escalates() -
             "summary": "",
         }
     ]
+    # Системное сообщение об эскалации пишет ai-runner, виджет его не дублирует.
+    assert core.calls == []
     session = repository.sessions[SESSION_ID]
     assert session.scenario_state is None
     assert session.is_escalated is True
