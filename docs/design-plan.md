@@ -1062,3 +1062,75 @@ async def get_agent_scenario(
    - где хранится `ScenarioState` в `tg_universal_bot` и `web_chat_widget`;
    - как реализован `EscalateAction` (достаточно ли текущих эндпоинтов `ai-runners` или нужен отдельный `POST /api/v1/sessions/{session_id}/escalate`);
    - как вручную проверить оба канала на тестовом YAML-сценарии.
+
+---
+
+## Шаг 18. Прямой эндпоинт эскалации `POST /api/v1/sessions/{session_id}/escalate` вместо обходного `run_agent` — **Запланировано**
+
+Цель: перевести клиентскую эскалацию из YAML-сценариев (`_escalate_from_scenario` в `tg_universal_bot` и `web_chat_widget`) с временного обходного пути через `run_agent` / `RunResponse.escalated` на прямой эндпоинт `POST /api/v1/sessions/{session_id}/escalate` в `ai-runners`, убрав `TODO(ai-runners)` и `build_escalation_prompt`.
+
+### 18.1. Разведка репозитория
+Проверить текущую реализацию:
+- `AiRunnerClient` в `libs/ai_runner_client` (как реализованы `POST`-методы вроде `save_session_message` и `release_session`, обработка ошибок и ретраев);
+- `_escalate_from_scenario`, `build_escalation_prompt` и пометки `TODO(ai-runners)` в `libs/ai_runner_client`, `services/tg_universal_bot` и `services/web_chat_widget`;
+- как именно в `tg_universal_bot` и `web_chat_widget` сейчас выполняется перевод в `ESCALATED` после получения `RunResponse.escalated` (создание тикета в чате операторов / топике форума, сохранение `escalation_id` в локальной БД, запуск таймера ожидания, отправка уведомления пользователю / WebSocket-кадра виджету).
+
+### 18.2. SDK (`libs/ai_runner_client`)
+1. Добавить Pydantic-модели нового эндпоинта:
+   - `EscalateSessionRequest`: `agent_id: int`, `reason: str`, `urgency: Literal["low", "normal", "high", "critical"] = "normal"`, `summary: str = ""`;
+   - `EscalateSessionResponse`: `escalation_id: int`, `session_id: str`, `agent_id: int`, `status: str`, `reason: str`, `urgency: str`, `summary: str`, `created_at: datetime`, `already_escalated: bool = False`.
+2. Добавить метод в `AiRunnerClient`:
+   ```python
+   async def escalate_session(
+       self,
+       session_id: str,
+       *,
+       agent_id: int,
+       reason: str,
+       urgency: str = "normal",
+       summary: str = "",
+   ) -> EscalateSessionResponse:
+   ```
+   - Делает `POST {API_PREFIX}/sessions/{session_id}/escalate`.
+   - Принимает как `201 Created`, так и `200 OK` (`already_escalated=True`).
+3. Заменить `build_escalation_prompt(action)` на чистый хелпер форматирования сводки для оператора `format_escalation_summary(action: EscalateAction) -> str`:
+   - при непустых `action.variables` формирует читаемую сводку `key: value` без инструкций для LLM;
+   - при отсутствии переменных возвращает `""`;
+   - старый `build_escalation_prompt` удалить, если он больше нигде не используется.
+
+### 18.3. `tg_universal_bot`
+Обновить `_escalate_from_scenario` (и при необходимости порт/адаптер клиента):
+- Вместо `run_agent(build_escalation_prompt(...))` вызывать `escalate_session(session_id, agent_id=..., reason=action.reason, urgency=action.urgency, summary=format_escalation_summary(action))`.
+- `run_agent` при `EscalateAction` не вызывается.
+- Использовать `EscalateSessionResponse` в той же логике открытия эскалации, что и для `RunResponse.escalated`:
+  - очистить `scenario_state` (`set_scenario_state(..., None)`);
+  - если `response.already_escalated` и локальная сессия уже в `ESCALATED` с тем же `escalation_id` — не создавать дубль тикета;
+  - иначе перевести локальную сессию в `ESCALATED`, создать тикет в операторском чате / топике форума (с `escalation_id`, `reason`, `urgency`, `summary`), поставить таймер автовозврата и отправить пользователю сообщение о подключении оператора (сняв reply-клавиатуру, если она была активна).
+- При сбое HTTP-вызова `escalate_session` (сеть / `5xx` / `4xx`):
+  - залогировать ошибку (`logger.exception` / `logger.warning` с `session_id`, `agent_id`);
+  - очистить `scenario_state` и отправить пользователю вежливое сообщение об ошибке подключения оператора; локальную сессию в `ESCALATED` не переводить.
+- Удалить комментарий `TODO(ai-runners)`.
+
+### 18.4. `web_chat_widget`
+Обновить `_escalate_from_scenario` аналогично:
+- Вместо `run_agent(...)` вызывать `escalate_session(...)` с `reason`, `urgency` и `format_escalation_summary(action)`; `run_agent` при `EscalateAction` не вызывается.
+- Очистить `scenario_state`, перевести локальную веб-сессию в `ESCALATED` с полученным `escalation_id` (с учётом `already_escalated`, без дублей) и отправить на фронтенд штатный WebSocket-кадр перевода на оператора; `widget.js` при этом скрывает меню/кнопки сценария и сбрасывает `type` поля ввода в `text`.
+- При ошибке вызова `escalate_session` залогировать ошибку, очистить `scenario_state`, отправить пользователю сообщение об ошибке подключения оператора, не переводя локальную сессию в `ESCALATED`.
+- Удалить комментарий `TODO(ai-runners)`.
+
+### 18.5. Тесты и проверки
+1. Unit-тесты SDK (`AiRunnerClient.escalate_session`):
+   - `201 Created` → `EscalateSessionResponse(..., already_escalated=False)`;
+   - `200 OK` → `EscalateSessionResponse(..., already_escalated=True)`;
+   - корректная сериализация `agent_id`, `reason`, `urgency`, `summary` и тест `format_escalation_summary` (с переменными и без них).
+2. Тесты `test_tg_bot_scenarios.py`:
+   - `EscalateAction` из YAML вызывает `escalate_session` (с `reason`, `urgency` и отформатированной сводкой переменных) и не вызывает `run_agent`;
+   - создаётся тикет в операторском чате с `escalation_id`, `scenario_state` очищается, локальная сессия в `ESCALATED`, reply-клавиатура снимается;
+   - кейс `already_escalated=True` не плодит дубль тикета;
+   - кейс ошибки `escalate_session` не переводит локальную сессию в `ESCALATED` и отправляет пользователю сообщение об ошибке.
+3. Тесты `test_web_widget.py`:
+   - `EscalateAction` вызывает `escalate_session` и не вызывает `run_agent`;
+   - веб-сессия переходит в `ESCALATED`, `scenario_state` очищается, клиенту уходит корректный WS-кадр;
+   - кейс ошибки `escalate_session` обрабатывается безопасно.
+4. Проверить, что в репозитории не осталось неиспользуемого `build_escalation_prompt` и устаревших `TODO(ai-runners)` по этому эндпоинту.
+5. Прогнать `make lint` (`ruff check`, `ruff format --check`, `mypy libs services`) и `make test`.
