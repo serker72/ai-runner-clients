@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any, Protocol, TypeVar
 
 from ai_runner_client.scenarios import CachedAgentScenario
@@ -10,6 +11,24 @@ from ai_runner_client.schemas import RunResponse, SessionStatusResponse
 from tg_universal_bot.bot_config import AgentOption
 
 T_co = TypeVar("T_co", covariant=True)
+
+
+@dataclass(frozen=True, slots=True)
+class InlineButtonSpec:
+    """Транспортно-нейтральная inline-кнопка (без aiogram в портах)."""
+
+    text: str
+    callback_data: str | None = None
+    url: str | None = None
+    web_app_url: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class ReplyButtonSpec:
+    """Транспортно-нейтральная кнопка reply-клавиатуры."""
+
+    text: str
+    request_contact: bool = False
 
 
 class ScenarioProvider(Protocol):
@@ -81,6 +100,19 @@ class TelegramGateway(Protocol):
         """Отправляет уже отформатированный HTML (без повторного экранирования)."""
         ...
 
+    async def send_html_with_keyboard(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        inline_rows: Sequence[Sequence[InlineButtonSpec]] | None = None,
+        reply_rows: Sequence[Sequence[ReplyButtonSpec]] | None = None,
+        remove_reply_keyboard: bool = False,
+        thread_id: int | None = None,
+    ) -> int:
+        """Отправляет HTML с inline/reply-клавиатурой либо снимает reply-клавиатуру."""
+        ...
+
     async def send_typing(self, chat_id: int) -> None:
         """Показывает пользователю статус «печатает…»."""
         ...
@@ -145,6 +177,6 @@ class TelegramGateway(Protocol):
         """Закрывает Forum Topic."""
         ...
 
-    async def answer_callback(self, callback_query_id: str, text: str) -> None:
-        """Отвечает на нажатие inline-кнопки."""
+    async def answer_callback(self, callback_query_id: str, text: str | None = None) -> None:
+        """Отвечает на нажатие inline-кнопки (``None`` — без всплывающего текста)."""
         ...

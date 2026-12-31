@@ -12,7 +12,15 @@ import httpx
 
 from ai_runner_client.escalation_release import ReleaseReason
 from ai_runner_client.escalation_timeout import EscalationTimer
-from ai_runner_client.scenarios import CachedAgentScenario
+from ai_runner_client.scenario_engine import (
+    EscalateAction,
+    ScenarioEngine,
+    ScenarioStepResult,
+    build_escalation_prompt,
+    filter_menu_buttons,
+    substitute_variables,
+)
+from ai_runner_client.scenarios import CachedAgentScenario, InputNode, MenuNode
 from ai_runner_client.session_messages import escalation_correlation_id
 from tg_universal_bot.bot_config import (
     AgentOption,
@@ -30,6 +38,7 @@ from tg_universal_bot.ports import (
     TelegramGateway,
 )
 from tg_universal_bot.repository import SessionRepository, SessionSnapshot, build_session_id
+from tg_universal_bot.scenario_renderer import TelegramScenarioRenderer
 
 if TYPE_CHECKING:
     from tg_universal_bot.release import SessionReleaser
@@ -84,12 +93,20 @@ class UserHandlers:
         self._timeout_minutes = timeout_minutes or (lambda: None)
         self._messages = messages
         self._scenario_provider = scenario_provider
+        self._scenario_engine = ScenarioEngine()
+        self._scenario_renderer = TelegramScenarioRenderer(gateway)
 
     def get_scenario(self, agent_id: int) -> CachedAgentScenario | None:
         """Точка расширения: закэшированный сценарий агента из памяти (без I/O)."""
         if self._scenario_provider is None:
             return None
         return self._scenario_provider.get(agent_id)
+
+    def _scenario_for_session(self, session: SessionSnapshot) -> CachedAgentScenario | None:
+        """Сценарий текущего агента сессии (синхронно из памяти, без сети)."""
+        if session.agent_id is None:
+            return None
+        return self.get_scenario(session.agent_id)
 
     @property
     def config(self) -> TelegramBotConfig:
@@ -114,7 +131,28 @@ class UserHandlers:
         if config.mode == "multi":
             await self._send_agent_choice(ctx, session.active_agent)
             return
+        cached = self._scenario_for_session(session)
+        if cached is not None:
+            await self._start_scenario(ctx, session, config, cached)
+            return
         await self._gateway.send_text(ctx.chat_id, config.welcome_message)
+
+    async def on_menu(self, ctx: UserContext) -> None:
+        """``/menu``: запуск YAML-сценария текущего агента (или сообщение об его отсутствии)."""
+        config = self.config
+        if not self._config_manager.is_active:
+            await self._gateway.send_text(ctx.chat_id, config.maintenance_message)
+            return
+        session = await self._get_or_create(ctx, config)
+        session = await self._sync_agent_id(session, config)
+        if session.is_escalated:
+            await self._gateway.send_text(ctx.chat_id, "Диалог ведёт оператор. Дождитесь ответа или отправьте /start.")
+            return
+        cached = self._scenario_for_session(session)
+        if cached is None:
+            await self._gateway.send_text(ctx.chat_id, "У этого ассистента нет меню. Задайте вопрос в чате.")
+            return
+        await self._start_scenario(ctx, session, config, cached)
 
     async def on_switch(self, ctx: UserContext) -> None:
         """``/switch``: смена агента (в режиме ``single`` — повторное приветствие)."""
@@ -139,7 +177,7 @@ class UserHandlers:
         session = await self._get_or_create(ctx, config)
         agent_id = resolve_agent_id(config, agent)
         session_id = build_session_id(self._service_code, ctx.user_id, agent, agent_id)
-        await self._repository.set_active_agent(
+        updated = await self._repository.set_active_agent(
             user_id=ctx.user_id,
             agent=agent,
             session_id=session_id,
@@ -164,13 +202,28 @@ class UserHandlers:
             },
         )
         await self._gateway.send_text(ctx.chat_id, f"✅ Активный ассистент: {self._agent_title(config, agent)}")
+        # Смена агента сбрасывает прежний прогресс сценария и запускает сценарий нового агента.
+        if updated.scenario_state is not None:
+            await self._repository.set_scenario_state(updated.session_id, None)
+        cached = self._scenario_for_session(updated)
+        if cached is not None:
+            await self._start_scenario(ctx, updated, config, cached)
         return True
 
-    async def on_message(self, ctx: UserContext, text: str, *, html_text: str | None = None) -> None:
+    async def on_message(
+        self,
+        ctx: UserContext,
+        text: str,
+        *,
+        html_text: str | None = None,
+        contact_phone: str | None = None,
+    ) -> None:
         """Входящее сообщение: пересылка оператору при эскалации либо ``/run``.
 
         В ``ai-runner`` (агент или история) всегда уходит обычный ``text``;
         ``html_text`` используется только для форматирования пересылки оператору.
+        При активном YAML-сценарии сообщение (и контакт телефона) обрабатывает
+        ``ScenarioEngine``; в режиме ``ESCALATED`` сценарий сообщения не перехватывает.
         """
         config = self.config
         if not self._config_manager.is_active:
@@ -194,6 +247,22 @@ class UserHandlers:
                     html_text=html_text,
                 )
                 return
+
+        if session.scenario_state is not None:
+            cached = self._scenario_for_session(session)
+            if cached is None:
+                await self._repository.set_scenario_state(session.session_id, None)
+            else:
+                handled = await self._handle_scenario_message(
+                    ctx,
+                    session,
+                    cached,
+                    text,
+                    contact_phone=contact_phone,
+                    config=config,
+                )
+                if handled:
+                    return
 
         await self._gateway.send_typing(ctx.chat_id)
         if session.agent_id is None:
@@ -268,6 +337,257 @@ class UserHandlers:
             # Клавиатуру снимает notifier при release — ему нужен актуальный message_id.
             await self._repository.set_cancel_message_id(session.session_id, message_id)
         return await self._release(session.session_id, "user_cancel")
+
+    async def on_scenario_button(
+        self,
+        ctx: UserContext,
+        *,
+        step_seq: int,
+        button_index: int,
+        callback_query_id: str,
+    ) -> None:
+        """Клик по кнопке сценарного меню (``callback_data = sc:<step_seq>:<index>``)."""
+        config = self.config
+        if not self._config_manager.is_active:
+            await self._gateway.answer_callback(callback_query_id, config.maintenance_message)
+            return
+        session = await self._get_or_create(ctx, config)
+        session = await self._sync_agent_id(session, config)
+        if session.is_escalated:
+            await self._gateway.answer_callback(callback_query_id, "Диалог ведёт оператор")
+            return
+        cached = self._scenario_for_session(session)
+        state = session.scenario_state
+        if cached is None or state is None:
+            await self._gateway.answer_callback(callback_query_id, "Меню устарело, отправьте /menu")
+            return
+        if step_seq != state.step_seq:
+            await self._gateway.answer_callback(callback_query_id, "Меню обновилось, выберите актуальный вариант")
+            return
+        node = cached.scenario.nodes.get(state.current_node_id)
+        if not isinstance(node, MenuNode):
+            await self._gateway.answer_callback(callback_query_id, "Меню устарело, отправьте /menu")
+            return
+        visible = filter_menu_buttons(node, "telegram")
+        if button_index < 0 or button_index >= len(visible):
+            await self._gateway.answer_callback(callback_query_id, "Меню обновилось, выберите актуальный вариант")
+            return
+        button = visible[button_index]
+        result = self._scenario_engine.on_button_click(
+            cached,
+            state,
+            button.id,
+            channel="telegram",
+            supported_flows=set(),
+        )
+        await self._gateway.answer_callback(callback_query_id)
+        await self._render_scenario_result(ctx, session, result, config)
+
+    async def on_scenario_cancel(
+        self,
+        ctx: UserContext,
+        *,
+        step_seq: int,
+        callback_query_id: str,
+    ) -> None:
+        """Отмена ввода по inline-кнопке ``sc_cancel:<step_seq>``."""
+        config = self.config
+        if not self._config_manager.is_active:
+            await self._gateway.answer_callback(callback_query_id, config.maintenance_message)
+            return
+        session = await self._get_or_create(ctx, config)
+        session = await self._sync_agent_id(session, config)
+        if session.is_escalated:
+            await self._gateway.answer_callback(callback_query_id, "Диалог ведёт оператор")
+            return
+        cached = self._scenario_for_session(session)
+        state = session.scenario_state
+        if cached is None or state is None:
+            await self._gateway.answer_callback(callback_query_id, "Меню устарело, отправьте /menu")
+            return
+        if step_seq != state.step_seq:
+            await self._gateway.answer_callback(callback_query_id, "Меню обновилось, выберите актуальный вариант")
+            return
+        result = self._scenario_engine.on_cancel(
+            cached,
+            state,
+            channel="telegram",
+            supported_flows=set(),
+        )
+        await self._gateway.answer_callback(callback_query_id)
+        await self._render_scenario_result(ctx, session, result, config)
+
+    async def _start_scenario(
+        self,
+        ctx: UserContext,
+        session: SessionSnapshot,
+        config: TelegramBotConfig,
+        cached: CachedAgentScenario,
+    ) -> None:
+        result = self._scenario_engine.start(cached, channel="telegram", supported_flows=set())
+        await self._render_scenario_result(ctx, session, result, config)
+
+    async def _render_scenario_result(
+        self,
+        ctx: UserContext,
+        session: SessionSnapshot,
+        result: ScenarioStepResult,
+        config: TelegramBotConfig,
+    ) -> None:
+        """Сохраняет состояние сценария, рендерит шаги и выполняет терминальное действие."""
+        if result.state is not None:
+            await self._repository.set_scenario_state(session.session_id, result.state)
+        elif session.scenario_state is not None:
+            await self._repository.set_scenario_state(session.session_id, None)
+        await self._scenario_renderer.render(ctx.chat_id, result)
+        if isinstance(result.terminal_action, EscalateAction):
+            await self._escalate_from_scenario(ctx, session, result.terminal_action, config)
+
+    async def _handle_scenario_message(
+        self,
+        ctx: UserContext,
+        session: SessionSnapshot,
+        cached: CachedAgentScenario,
+        text: str,
+        *,
+        contact_phone: str | None,
+        config: TelegramBotConfig,
+    ) -> bool:
+        """Обрабатывает текстовое сообщение/контакт при активном сценарии.
+
+        Возвращает ``True``, если сообщение обработано сценарием (в AI-чат не идёт).
+        """
+        state = session.scenario_state
+        if state is None:
+            return False
+        node = cached.scenario.nodes.get(state.current_node_id)
+        if node is None:
+            result = self._scenario_engine.start(cached, channel="telegram", supported_flows=set())
+            await self._render_scenario_result(ctx, session, result, config)
+            return True
+
+        if isinstance(node, InputNode):
+            if contact_phone is not None and node.input_type == "phone":
+                result = self._scenario_engine.on_input(
+                    cached,
+                    state,
+                    contact_phone,
+                    channel="telegram",
+                    supported_flows=set(),
+                )
+            elif node.cancel_next is not None and text.strip().lower() in {"отмена", "cancel"}:
+                result = self._scenario_engine.on_cancel(
+                    cached,
+                    state,
+                    channel="telegram",
+                    supported_flows=set(),
+                )
+            else:
+                result = self._scenario_engine.on_input(
+                    cached,
+                    state,
+                    text,
+                    channel="telegram",
+                    supported_flows=set(),
+                )
+            await self._render_scenario_result(ctx, session, result, config)
+            return True
+
+        if isinstance(node, MenuNode):
+            telegram = node.channels.telegram if node.channels is not None else None
+            layout = telegram.layout if telegram is not None else "inline"
+            if layout == "reply":
+                visible = filter_menu_buttons(node, "telegram")
+                normalized = text.strip()
+                for button in visible:
+                    label = substitute_variables(button.text, state.variables).strip()
+                    if label == normalized:
+                        result = self._scenario_engine.on_button_click(
+                            cached,
+                            state,
+                            button.id,
+                            channel="telegram",
+                            supported_flows=set(),
+                        )
+                        await self._render_scenario_result(ctx, session, result, config)
+                        return True
+                await self._gateway.send_text(ctx.chat_id, "Пожалуйста, выберите вариант с клавиатуры.")
+                return True
+            await self._gateway.send_text(
+                ctx.chat_id,
+                "Пожалуйста, выберите пункт меню выше или отправьте /menu для возврата.",
+            )
+            return True
+
+        # Текущий узел не может быть интерактивным (message/builtin) — сбрасываем сценарий.
+        await self._repository.set_scenario_state(session.session_id, None)
+        return False
+
+    async def _escalate_from_scenario(
+        self,
+        ctx: UserContext,
+        session: SessionSnapshot,
+        action: EscalateAction,
+        config: TelegramBotConfig,
+    ) -> None:
+        """Инициация эскалации из терминального действия сценария.
+
+        В ``ai-runner`` пока нет отдельного HTTP-эндпоинта создания эскалации
+        от клиента, поэтому причина/срочность/собранные поля передаются в
+        штатный запуск агента, а перевод сессии в ``ESCALATED`` выполняется
+        штатной веткой ``RunResponse.escalated`` + ``EscalationEvent``.
+        """
+        if session.agent_id is None:
+            logger.error(
+                "agent_id is not configured for scenario escalation",
+                extra={"session_id": session.session_id, "service_code": self._service_code},
+            )
+            await self._gateway.send_text(ctx.chat_id, config.error_fallback_message)
+            return
+        prompt = build_escalation_prompt(action)
+        try:
+            response = await self._ai_runner.run_agent(
+                session.agent_id,
+                prompt,
+                session.session_id,
+                self._client_context(ctx),
+            )
+        except httpx.HTTPError:
+            logger.exception(
+                "ai-runner scenario escalation run failed",
+                extra={
+                    "session_id": session.session_id,
+                    "agent": session.active_agent,
+                    "agent_id": session.agent_id,
+                },
+            )
+            await self._gateway.send_text(ctx.chat_id, config.error_fallback_message)
+            return
+        if response.output:
+            for part in format_assistant_message(
+                output=response.output,
+                agent_name=session.active_agent if config.mode == "multi" else None,
+            ):
+                await self._gateway.send_html(ctx.chat_id, part)
+        if response.escalated:
+            await self._repository.set_escalated(session.session_id, is_escalated=True)
+            logger.info(
+                "session escalated by scenario",
+                extra={
+                    "session_id": session.session_id,
+                    "agent": response.agent,
+                    "service_code": self._service_code,
+                },
+            )
+            await self._send_escalation_notice(ctx.chat_id, session.session_id, config)
+            return
+        # TODO(ai-runners): заменить на POST /api/v1/sessions/{session_id}/escalate,
+        # когда ядро предоставит HTTP-метод создания эскалации от клиента.
+        logger.warning(
+            "scenario escalation fallback did not escalate session in ai-runner",
+            extra={"session_id": session.session_id, "service_code": self._service_code},
+        )
+        await self._gateway.send_text(ctx.chat_id, config.error_fallback_message)
 
     async def _send_escalation_notice(self, chat_id: int, session_id: str, config: TelegramBotConfig) -> None:
         """Уведомление о переводе на оператора; при включённой опции — с кнопкой отмены."""

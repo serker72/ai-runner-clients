@@ -5,7 +5,7 @@ from __future__ import annotations
 from datetime import datetime
 from typing import TYPE_CHECKING
 
-from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, UniqueConstraint, func
+from sqlalchemy import BigInteger, Boolean, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import Mapped, mapped_column
 
 from ai_runner_client.db.base import make_schema_base
@@ -82,6 +82,8 @@ class UserAgentSession(Base):
     operator_replied_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     # Время последней активности в эскалации (старт, сообщение пользователя, ответ оператора).
     last_activity_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Сериализованный ``ScenarioState`` активного YAML-сценария (JSON-строка, NULL — AI-чат).
+    scenario_state: Mapped[str | None] = mapped_column(Text, nullable=True)
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

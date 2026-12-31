@@ -30,6 +30,12 @@ from tg_universal_bot.handlers.operator import RELEASE_CALLBACK_PREFIX
 from tg_universal_bot.handlers.user import CANCEL_CALLBACK_PREFIX
 from tg_universal_bot.release import EscalationTimeoutHandler, create_release_use_case
 from tg_universal_bot.repository import TgSessionRepository
+from tg_universal_bot.scenario_renderer import (
+    SCENARIO_CALLBACK_PREFIX,
+    SCENARIO_CANCEL_PREFIX,
+    parse_scenario_callback,
+    parse_scenario_cancel,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -145,6 +151,56 @@ def build_router(
         if ctx is not None:
             await user_handlers.on_switch(ctx)
 
+    @router.message(Command("menu"), F.chat.type == ChatType.PRIVATE)
+    async def handle_menu(message: Message) -> None:
+        ctx = _user_context(message)
+        if ctx is not None:
+            await user_handlers.on_menu(ctx)
+
+    @router.callback_query(F.data.startswith(SCENARIO_CALLBACK_PREFIX))
+    async def handle_scenario_button(callback: CallbackQuery) -> None:
+        if callback.data is None or callback.from_user is None or callback.message is None:
+            await callback.answer()
+            return
+        parsed = parse_scenario_callback(callback.data)
+        if parsed is None:
+            await callback.answer()
+            return
+        step_seq, button_index = parsed
+        ctx = UserContext(
+            user_id=callback.from_user.id,
+            chat_id=callback.message.chat.id,
+            username=callback.from_user.username,
+            full_name=callback.from_user.full_name,
+        )
+        await user_handlers.on_scenario_button(
+            ctx,
+            step_seq=step_seq,
+            button_index=button_index,
+            callback_query_id=callback.id,
+        )
+
+    @router.callback_query(F.data.startswith(SCENARIO_CANCEL_PREFIX))
+    async def handle_scenario_cancel(callback: CallbackQuery) -> None:
+        if callback.data is None or callback.from_user is None or callback.message is None:
+            await callback.answer()
+            return
+        step_seq = parse_scenario_cancel(callback.data)
+        if step_seq is None:
+            await callback.answer()
+            return
+        ctx = UserContext(
+            user_id=callback.from_user.id,
+            chat_id=callback.message.chat.id,
+            username=callback.from_user.username,
+            full_name=callback.from_user.full_name,
+        )
+        await user_handlers.on_scenario_cancel(
+            ctx,
+            step_seq=step_seq,
+            callback_query_id=callback.id,
+        )
+
     @router.callback_query(F.data.startswith(AGENT_CALLBACK_PREFIX))
     async def handle_agent_choice(callback: CallbackQuery) -> None:
         if callback.data is None or callback.from_user is None or callback.message is None:
@@ -194,11 +250,17 @@ def build_router(
     @router.message(F.chat.type == ChatType.PRIVATE)
     async def handle_user_message(message: Message) -> None:
         content = extract_message_content(message)
-        if content is None:
+        contact_phone = message.contact.phone_number if message.contact is not None else None
+        if content is None and contact_phone is None:
             return
         ctx = _user_context(message)
         if ctx is not None:
-            await user_handlers.on_message(ctx, content, html_text=message.html_text)
+            await user_handlers.on_message(
+                ctx,
+                content or "",
+                html_text=message.html_text,
+                contact_phone=contact_phone,
+            )
 
     return router
 

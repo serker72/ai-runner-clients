@@ -8,10 +8,18 @@ from collections.abc import Sequence
 from aiogram import Bot
 from aiogram.enums import ChatAction, ParseMode
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+from aiogram.types import (
+    InlineKeyboardButton,
+    InlineKeyboardMarkup,
+    KeyboardButton,
+    ReplyKeyboardMarkup,
+    ReplyKeyboardRemove,
+    WebAppInfo,
+)
 
 from tg_universal_bot.bot_config import AgentOption
 from tg_universal_bot.formatting import escape_html, split_text
+from tg_universal_bot.ports import InlineButtonSpec, ReplyButtonSpec
 
 logger = logging.getLogger(__name__)
 
@@ -61,6 +69,50 @@ class AiogramGateway:
             )
             message_id = message.message_id
         return message_id
+
+    async def send_html_with_keyboard(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        inline_rows: Sequence[Sequence[InlineButtonSpec]] | None = None,
+        reply_rows: Sequence[Sequence[ReplyButtonSpec]] | None = None,
+        remove_reply_keyboard: bool = False,
+        thread_id: int | None = None,
+    ) -> int:
+        """Отправляет HTML с inline/reply-клавиатурой или снимает reply-клавиатуру."""
+        markup: InlineKeyboardMarkup | ReplyKeyboardMarkup | ReplyKeyboardRemove | None = None
+        if inline_rows is not None:
+            markup = InlineKeyboardMarkup(
+                inline_keyboard=[[self._inline_button(spec) for spec in row] for row in inline_rows]
+            )
+        elif reply_rows is not None:
+            markup = ReplyKeyboardMarkup(
+                keyboard=[
+                    [KeyboardButton(text=spec.text, request_contact=spec.request_contact) for spec in row]
+                    for row in reply_rows
+                ],
+                resize_keyboard=True,
+                one_time_keyboard=True,
+            )
+        elif remove_reply_keyboard:
+            markup = ReplyKeyboardRemove()
+        message = await self._bot.send_message(
+            chat_id=chat_id,
+            text=text,
+            message_thread_id=thread_id,
+            parse_mode=ParseMode.HTML,
+            reply_markup=markup,
+        )
+        return message.message_id
+
+    @staticmethod
+    def _inline_button(spec: InlineButtonSpec) -> InlineKeyboardButton:
+        if spec.web_app_url is not None:
+            return InlineKeyboardButton(text=spec.text, web_app=WebAppInfo(url=spec.web_app_url))
+        if spec.url is not None:
+            return InlineKeyboardButton(text=spec.text, url=spec.url)
+        return InlineKeyboardButton(text=spec.text, callback_data=(spec.callback_data or "")[:64])
 
     async def send_typing(self, chat_id: int) -> None:
         await self._bot.send_chat_action(chat_id=chat_id, action=ChatAction.TYPING)
@@ -178,5 +230,5 @@ class AiogramGateway:
     async def close_topic(self, chat_id: int, thread_id: int) -> None:
         await self._bot.close_forum_topic(chat_id=chat_id, message_thread_id=thread_id)
 
-    async def answer_callback(self, callback_query_id: str, text: str) -> None:
+    async def answer_callback(self, callback_query_id: str, text: str | None = None) -> None:
         await self._bot.answer_callback_query(callback_query_id=callback_query_id, text=text)

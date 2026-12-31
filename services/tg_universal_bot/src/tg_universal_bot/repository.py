@@ -13,6 +13,7 @@ from sqlalchemy.sql.dml import Update
 
 from ai_runner_client.escalation_release import EscalationReleaseOutcome
 from ai_runner_client.escalation_timeout import TimeoutSessionState
+from ai_runner_client.scenario_engine import ScenarioState
 from tg_universal_bot.bot_config import agent_slug
 from tg_universal_bot.models import UserAgentSession, UserSession
 
@@ -39,6 +40,8 @@ class SessionSnapshot:
     # Устойчивая привязка к агенту (``None`` — запись создана до Expand-фазы).
     agent_id: int | None = None
     active_agent_id: int | None = None
+    # Активное состояние YAML-сценария (``None`` — обычный AI-чат).
+    scenario_state: ScenarioState | None = None
 
 
 class SessionRepository(Protocol):
@@ -82,6 +85,8 @@ class SessionRepository(Protocol):
 
     async def set_escalated(self, session_id: str, *, is_escalated: bool) -> None: ...
 
+    async def set_scenario_state(self, session_id: str, state: ScenarioState | None) -> None: ...
+
     async def mark_escalated(
         self,
         session_id: str,
@@ -124,6 +129,17 @@ def build_session_id(
     return f"tg:{service_code}:{user_id}:{suffix}"
 
 
+def parse_scenario_state(raw: str | None) -> ScenarioState | None:
+    """Восстанавливает ``ScenarioState`` из JSON-строки БД (битые данные не роняют диалог)."""
+    if not raw:
+        return None
+    try:
+        return ScenarioState.model_validate_json(raw)
+    except ValueError:
+        logger.warning("invalid scenario_state in session ignored")
+        return None
+
+
 def to_snapshot(user: UserSession, agent_session: UserAgentSession) -> SessionSnapshot:
     """Преобразует пару ORM-строк (пользователь + агент) в снимок."""
     return SessionSnapshot(
@@ -142,6 +158,7 @@ def to_snapshot(user: UserSession, agent_session: UserAgentSession) -> SessionSn
         last_activity_at=agent_session.last_activity_at,
         agent_id=agent_session.agent_id,
         active_agent_id=user.active_agent_id,
+        scenario_state=parse_scenario_state(agent_session.scenario_state),
     )
 
 
@@ -378,6 +395,13 @@ class TgSessionRepository:
         async with self._sessions() as session:
             row = await self._require(session, session_id)
             row.is_escalated = is_escalated
+            await session.commit()
+
+    async def set_scenario_state(self, session_id: str, state: ScenarioState | None) -> None:
+        """Сохраняет (или очищает) состояние активного YAML-сценария сессии."""
+        async with self._sessions() as session:
+            row = await self._require(session, session_id)
+            row.scenario_state = state.model_dump_json() if state is not None else None
             await session.commit()
 
     async def mark_escalated(
