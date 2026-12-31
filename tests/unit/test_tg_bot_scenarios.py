@@ -12,6 +12,7 @@ import httpx
 from ai_runner_client.scenario_engine import EscalateAction, ScenarioState
 from ai_runner_client.scenarios import AgentScenarioDefinition, CachedAgentScenario
 from ai_runner_client.schemas import EscalateSessionResponse, RunResponse, SessionStatusResponse
+from ai_runner_client.session_messages import SessionMessageRecorder
 from tg_universal_bot.bot_config import AgentOption, TelegramBotConfig
 from tg_universal_bot.handlers.user import UserContext, UserHandlers
 from tg_universal_bot.ports import InlineButtonSpec, ReplyButtonSpec
@@ -443,11 +444,29 @@ class FakeSessionRepository:
         return None
 
 
+class FakeMessageCore:
+    """Фейк ``AiRunnerClient.save_session_message`` под реальным рекордером SDK."""
+
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, str, str, str | None]] = []
+
+    async def save_session_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        correlation_id: str | None = None,
+    ) -> object:
+        self.calls.append((session_id, role, content, correlation_id))
+        return object()
+
+
 def build_handlers(
     *,
     scenario: dict[str, Any] | None = None,
     config: TelegramBotConfig | None = None,
     runner: FakeAgentRunner | None = None,
+    messages: SessionMessageRecorder | None = None,
 ) -> tuple[UserHandlers, FakeGateway, FakeSessionRepository, FakeAgentRunner, FakeScenarioProvider]:
     config = config or TelegramBotConfig(
         default_agent="Dental Support",
@@ -465,6 +484,7 @@ def build_handlers(
         gateway=gateway,
         service_code=SERVICE_CODE,
         scenario_provider=scenarios,
+        messages=messages,
     )
     return handlers, gateway, repository, runner, scenarios
 
@@ -722,7 +742,11 @@ class TestMessageRouting:
                 }
             },
         }
-        handlers, gateway, repository, runner, _ = build_handlers(scenario=definition)
+        core = FakeMessageCore()
+        handlers, gateway, repository, runner, _ = build_handlers(
+            scenario=definition,
+            messages=SessionMessageRecorder(core=core, service_code=SERVICE_CODE),
+        )
         await handlers.on_start(CTX)
         await handlers.on_scenario_button(CTX, step_seq=1, button_index=0, callback_query_id="cq1")
 
@@ -736,6 +760,8 @@ class TestMessageRouting:
                 "summary": "",
             }
         ]
+        # Системное сообщение об эскалации пишет ai-runner, бот его не дублирует.
+        assert core.calls == []
         session = repository.sessions[SESSION_ID]
         assert session.scenario_state is None
         assert session.is_escalated is True

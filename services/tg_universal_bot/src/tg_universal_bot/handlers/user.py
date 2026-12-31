@@ -22,7 +22,7 @@ from ai_runner_client.scenario_engine import (
 )
 from ai_runner_client.scenarios import CachedAgentScenario, InputNode, MenuNode
 from ai_runner_client.schemas import EscalationEvent
-from ai_runner_client.session_messages import ESCALATION_EVENT_TEXT, escalation_correlation_id
+from ai_runner_client.session_messages import escalation_correlation_id
 from tg_universal_bot.bot_config import (
     AgentOption,
     TelegramBotConfig,
@@ -643,7 +643,6 @@ class UserHandlers:
                 timeout_minutes=self._timeout_minutes(),
             )
             await self._schedule_escalation_timeout(session.session_id, event.escalation_id, expires_at)
-            await self._save_escalation_event(session.session_id, event.escalation_id)
             return
         user_name = ctx.full_name.strip() or (f"@{ctx.username}" if ctx.username else f"user {session.session_id}")
         thread_id: int | None = None
@@ -670,7 +669,6 @@ class UserHandlers:
             timeout_minutes=self._timeout_minutes(),
         )
         await self._schedule_escalation_timeout(session.session_id, event.escalation_id, expires_at)
-        await self._save_escalation_event(session.session_id, event.escalation_id)
 
     async def _schedule_escalation_timeout(
         self,
@@ -684,15 +682,6 @@ class UserHandlers:
                 escalation_id=escalation_id,
                 expected_expires_at=expires_at,
             )
-
-    async def _save_escalation_event(self, session_id: str, escalation_id: int) -> None:
-        if self._messages is None:
-            return
-        await self._messages.save_system(
-            session_id,
-            ESCALATION_EVENT_TEXT,
-            correlation_id=escalation_correlation_id(escalation_id),
-        )
 
     async def _send_escalation_notice(
         self,

@@ -19,7 +19,7 @@ from aiogram.types import Message, Update
 from ai_runner_client.escalation_release import EscalationReleaseOutcome
 from ai_runner_client.escalation_timeout import EscalationTimeoutMessage, TimeoutSessionState
 from ai_runner_client.schemas import EscalationEvent, RunResponse, SessionStatusResponse
-from ai_runner_client.session_messages import ESCALATION_EVENT_TEXT, SessionMessageRecorder, release_event_text
+from ai_runner_client.session_messages import SessionMessageRecorder, release_event_text
 from tg_universal_bot.aiogram_gateway import build_agent_keyboard
 from tg_universal_bot.bot_config import AgentOption, TelegramBotConfig
 from tg_universal_bot.formatting import (
@@ -802,6 +802,8 @@ async def test_escalated_flag_from_ai_runner_marks_session() -> None:
     session = await fixture.repository.get_session_by_session_id(SESSION_ID)
     assert session is not None
     assert session.is_escalated is True
+    # Системное сообщение об эскалации пишет ai-runner, бот его не дублирует.
+    assert not any(call[1] == "system" for call in fixture.message_core.calls)
 
 
 async def test_multi_mode_switch_updates_session_id() -> None:
@@ -1020,18 +1022,19 @@ async def test_operator_message_is_relayed_only_for_own_topic() -> None:
     assert len(fixture.gateway.html_messages) == 1
 
 
-async def test_operator_reply_and_escalation_are_saved_to_core_history() -> None:
+async def test_operator_reply_is_saved_and_escalation_does_not_save_system_event() -> None:
     fixture = make_fixture()
     await open_session(fixture)
 
     await fixture.operator_handlers.handle_escalation(make_event(7))
+    # Сообщение «Диалог переведён на оператора.» пишет сам ai-runner при создании эскалации.
+    assert fixture.message_core.calls == []
     topic_id = fixture.gateway.cards[0].thread_id
     assert topic_id is not None
 
     await fixture.operator_handlers.on_operator_message(topic_id, "Я на связи")
 
     assert fixture.message_core.calls == [
-        (SESSION_ID, "system", ESCALATION_EVENT_TEXT, "escalation:7"),
         (SESSION_ID, "operator", "Я на связи", "escalation:7"),
     ]
 
@@ -1051,16 +1054,14 @@ async def test_core_message_failure_does_not_block_operator_reply() -> None:
     assert "Я на связи" in fixture.gateway.html_messages[-1].text
 
 
-async def test_duplicate_escalation_does_not_repeat_system_event() -> None:
+async def test_escalation_does_not_save_system_event() -> None:
     fixture = make_fixture()
     await open_session(fixture)
 
     await fixture.operator_handlers.handle_escalation(make_event(7))
     await fixture.operator_handlers.handle_escalation(make_event(7))
 
-    assert fixture.message_core.calls == [
-        (SESSION_ID, "system", ESCALATION_EVENT_TEXT, "escalation:7"),
-    ]
+    assert fixture.message_core.calls == []
 
 
 async def test_release_by_operator_records_system_event() -> None:

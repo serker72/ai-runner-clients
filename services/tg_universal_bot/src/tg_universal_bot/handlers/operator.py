@@ -8,7 +8,7 @@ from typing import TYPE_CHECKING, Any
 
 from ai_runner_client.escalation_timeout import EscalationTimer
 from ai_runner_client.schemas import EscalationEvent
-from ai_runner_client.session_messages import ESCALATION_EVENT_TEXT, escalation_correlation_id
+from ai_runner_client.session_messages import escalation_correlation_id
 from tg_universal_bot.bot_config import TelegramBotConfig
 from tg_universal_bot.formatting import (
     format_escalation_card,
@@ -94,7 +94,6 @@ class OperatorHandlers:
                 escalation_id=event.escalation_id,
                 timeout_minutes=self._timeout_minutes(),
             )
-            await self._save_escalation_event(event.session_id, event.escalation_id)
             return
 
         thread_id = await self._resolve_topic(config, event, session.is_escalated, session.topic_id, user_name)
@@ -120,7 +119,6 @@ class OperatorHandlers:
                 escalation_id=event.escalation_id,
                 expected_expires_at=expires_at,
             )
-        await self._save_escalation_event(event.session_id, event.escalation_id)
         logger.info(
             "escalation ticket created",
             extra={
@@ -236,16 +234,6 @@ class OperatorHandlers:
         if callback_query_id is not None:
             await self._gateway.answer_callback(callback_query_id, "Диалог возвращён боту")
         return True
-
-    async def _save_escalation_event(self, session_id: str, escalation_id: int) -> None:
-        """Служебное событие «диалог переведён на оператора» в историю ``ai-runner``."""
-        if self._messages is None:
-            return
-        await self._messages.save_system(
-            session_id,
-            ESCALATION_EVENT_TEXT,
-            correlation_id=escalation_correlation_id(escalation_id),
-        )
 
     async def _resolve_topic(
         self,
