@@ -12,6 +12,7 @@ import httpx
 
 from ai_runner_client.escalation_release import ReleaseReason
 from ai_runner_client.escalation_timeout import EscalationTimer
+from ai_runner_client.session_messages import escalation_correlation_id
 from tg_universal_bot.bot_config import (
     AgentOption,
     TelegramBotConfig,
@@ -19,7 +20,7 @@ from tg_universal_bot.bot_config import (
     resolve_agent_name_by_id,
 )
 from tg_universal_bot.formatting import format_agent_menu_text, format_assistant_message, format_user_message
-from tg_universal_bot.ports import AgentRunner, ConfigProvider, TelegramGateway
+from tg_universal_bot.ports import AgentRunner, ConfigProvider, SessionMessages, TelegramGateway
 from tg_universal_bot.repository import SessionRepository, SessionSnapshot, build_session_id
 
 if TYPE_CHECKING:
@@ -61,6 +62,7 @@ class UserHandlers:
         clock: Callable[[], datetime] | None = None,
         timer: EscalationTimer | None = None,
         timeout_minutes: Callable[[], int | None] | None = None,
+        messages: SessionMessages | None = None,
     ) -> None:
         self._config_manager = config_manager
         self._repository = repository
@@ -71,6 +73,7 @@ class UserHandlers:
         self._clock = clock or (lambda: datetime.now(UTC))
         self._timer = timer
         self._timeout_minutes = timeout_minutes or (lambda: None)
+        self._messages = messages
 
     @property
     def config(self) -> TelegramBotConfig:
@@ -313,6 +316,13 @@ class UserHandlers:
             thread_id=topic_id if config.use_forum_topics else None,
         )
         if session_id is not None:
+            # Сообщения, отправленные в обход /run, в историю ядра пишем сами.
+            if self._messages is not None:
+                await self._messages.save_user(
+                    session_id,
+                    text,
+                    correlation_id=escalation_correlation_id(escalation_id),
+                )
             expires_at = await self._repository.touch_activity(
                 session_id,
                 timeout_minutes=self._timeout_minutes(),

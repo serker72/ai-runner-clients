@@ -642,6 +642,7 @@ def make_fixture(
         releaser=releaser,
         timer=timer,
         timeout_minutes=lambda: current_config.escalation_timeout_minutes,
+        messages=messages,
     )
     operator_handlers = OperatorHandlers(
         config_manager=config_manager,
@@ -832,6 +833,58 @@ async def test_escalated_message_is_forwarded_to_operator_topic() -> None:
     assert "Оператор, вы здесь?" in forwarded.text
     assert "Пользователь (Тикет #7):" in forwarded.text
     assert "Оператор:</b>" not in forwarded.text
+    # Сообщение в обход /run сохраняется в историю ядра с ролью user.
+    assert (SESSION_ID, "user", "Оператор, вы здесь?", "escalation:7") in fixture.message_core.calls
+
+
+async def test_escalated_message_save_failure_does_not_block_forwarding() -> None:
+    fixture = make_fixture()
+    await open_session(fixture)
+    await fixture.repository.mark_escalated(SESSION_ID, topic_id=555, escalation_id=7)
+    fixture.message_core.error = httpx.ConnectError("ai-runner is down")
+
+    await fixture.user_handlers.on_message(fixture.context, "Оператор, вы здесь?")
+
+    assert len(fixture.gateway.html_messages) == 1
+    assert "Оператор, вы здесь?" in fixture.gateway.html_messages[0].text
+
+
+async def test_escalation_initiator_is_not_saved_as_user_by_bot() -> None:
+    fixture = make_fixture(
+        response=RunResponse(
+            agent="Dental Support",
+            output="Подключаю оператора",
+            session_status="escalated",
+            escalated=True,
+        )
+    )
+    await open_session(fixture)
+
+    await fixture.user_handlers.on_message(fixture.context, "Хочу к человеку")
+
+    # Инициатор уже сохранён пайплайном /run — бот не дублирует его как user.
+    assert not any(call[1] == "user" for call in fixture.message_core.calls)
+
+
+def test_extract_message_content_uses_caption_or_attachment_label() -> None:
+    from tg_universal_bot.main import extract_message_content
+
+    photo = Message.model_construct(
+        message_id=1,
+        date=NOW,
+        chat={"id": CHAT_ID, "type": "private"},
+        photo=[{"file_id": "f", "file_unique_id": "u", "width": 1, "height": 1}],
+    )
+    assert extract_message_content(photo) == "[Фото]"
+
+    photo_with_caption = Message.model_construct(
+        message_id=2,
+        date=NOW,
+        chat={"id": CHAT_ID, "type": "private"},
+        photo=[{"file_id": "f", "file_unique_id": "u", "width": 1, "height": 1}],
+        caption="Подпись к фото",
+    )
+    assert extract_message_content(photo_with_caption) == "Подпись к фото"
 
 
 # --- Эскалации из RabbitMQ ------------------------------------------------

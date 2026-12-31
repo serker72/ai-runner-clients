@@ -49,6 +49,7 @@ class WidgetServices:
     service_code: str
     releaser: SessionReleaser
     timer: EscalationTimer | None = None
+    messages: SessionMessages | None = None
 
     def current_config(self) -> WebWidgetConfig:
         """Актуальный конфиг; значения по умолчанию, пока ``ai-runner`` не ответил."""
@@ -424,6 +425,13 @@ async def _forward_to_operator(
         )
         return
     await services.bridge.forward_user_message(session.external_thread_id, text, sender_name)
+    if services.messages is not None:
+        # Сообщения, отправленные в обход /run, в историю ядра пишем сами.
+        await services.messages.save_user(
+            session.session_id,
+            text,
+            correlation_id=escalation_correlation_id(session.last_escalation_id),
+        )
     expires_at = await services.repository.touch_activity(
         session.session_id,
         timeout_minutes=services.timeout_minutes(),

@@ -164,6 +164,43 @@ async def test_save_session_message_posts_role_and_content(
     assert saved.id == 11
 
 
+async def test_save_session_message_supports_user_role(
+    client_factory: Callable[..., AiRunnerClient],
+) -> None:
+    captured: dict[str, Any] = {}
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        captured["path"] = request.url.path
+        captured["body"] = json.loads(request.content)
+        return httpx.Response(
+            201,
+            json={
+                "id": 12,
+                "session_id": "tg:tg_demo:42",
+                "role": "user",
+                "content": "Оператор, вы здесь?",
+                "correlation_id": "escalation:7",
+                "created_at": "2026-01-01T12:00:00Z",
+            },
+        )
+
+    async with client_factory(handler) as client:
+        saved = await client.save_session_message(
+            "tg:tg_demo:42",
+            "user",
+            "Оператор, вы здесь?",
+            correlation_id="escalation:7",
+        )
+
+    assert captured["path"] == "/api/v1/sessions/tg:tg_demo:42/messages"
+    assert captured["body"] == {
+        "role": "user",
+        "content": "Оператор, вы здесь?",
+        "correlation_id": "escalation:7",
+    }
+    assert saved.role == "user"
+
+
 async def test_save_session_message_raises_on_core_error(
     client_factory: Callable[..., AiRunnerClient],
 ) -> None:

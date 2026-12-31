@@ -8,7 +8,7 @@ from typing import Any, Literal
 from pydantic import BaseModel, ConfigDict, Field
 
 #: Роли сообщений, которые клиентские сервисы дописывают в историю сессии.
-SessionMessageRole = Literal["operator", "system"]
+SessionMessageRole = Literal["user", "operator", "system"]
 
 
 class RunRequest(BaseModel):

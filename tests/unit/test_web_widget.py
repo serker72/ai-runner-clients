@@ -537,6 +537,7 @@ def make_services(
     connections: ConnectionManager | None = None,
     releaser: Any = None,
     config_version: int = 3,
+    messages: SessionMessageRecorder | None = None,
 ) -> WidgetServices:
     repository = repository or FakeChatRepository()
     ai_runner = ai_runner or FakeAgentRunner()
@@ -558,6 +559,7 @@ def make_services(
             bridge=bridge,
             connections=connections,
         ),
+        messages=messages,
     )
 
 
@@ -1033,6 +1035,40 @@ async def test_websocket_escalated_dialog_forwards_to_operator_bridge() -> None:
     assert bridge.forwarded == [("901", "Оператор, вы здесь?", "Иван Петров")]
     assert socket.payloads("history")[0]["is_escalated"] is True
     assert repository.contents() == ["Оператор, вы здесь?"]
+
+
+async def test_websocket_escalated_dialog_saves_user_message_to_core_history() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    bridge = FakeOperatorBridge()
+    messages, core = make_messages()
+    services = make_services(repository=repository, bridge=bridge, messages=messages)
+    socket = FakeWebSocket(
+        services=services,
+        query_params={"session_id": SESSION_ID},
+        incoming=[{"type": "message", "text": "Оператор, вы здесь?"}],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert core.calls == [(SESSION_ID, "user", "Оператор, вы здесь?", "escalation:7")]
+
+
+async def test_websocket_escalated_save_failure_does_not_block_forwarding() -> None:
+    repository = FakeChatRepository()
+    repository.add_session(is_escalated=True, bridge_type="telegram", external_thread_id="901", last_escalation_id=7)
+    bridge = FakeOperatorBridge()
+    messages, _ = make_messages(error=httpx.ConnectError("ai-runner is down"))
+    services = make_services(repository=repository, bridge=bridge, messages=messages)
+    socket = FakeWebSocket(
+        services=services,
+        query_params={"session_id": SESSION_ID},
+        incoming=[{"type": "message", "text": "Оператор, вы здесь?"}],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert bridge.forwarded == [("901", "Оператор, вы здесь?", "Иван Петров")]
 
 
 async def test_websocket_escalated_without_thread_notifies_visitor() -> None:

@@ -35,6 +35,16 @@ class FakeCore:
         return object()
 
 
+async def test_save_user_sends_role_user() -> None:
+    core = FakeCore()
+    recorder = SessionMessageRecorder(core=core, service_code="tg_test")
+
+    saved = await recorder.save_user("tg:tg_test:42:303", "Оператор, вы здесь?", correlation_id="escalation:7")
+
+    assert saved is True
+    assert core.calls == [("tg:tg_test:42:303", "user", "Оператор, вы здесь?", "escalation:7")]
+
+
 async def test_save_operator_sends_role_operator() -> None:
     core = FakeCore()
     recorder = SessionMessageRecorder(core=core, service_code="tg_test")

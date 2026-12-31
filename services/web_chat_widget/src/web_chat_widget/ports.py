@@ -34,7 +34,15 @@ class AgentRunner(Protocol):
 
 
 class SessionMessages(Protocol):
-    """Best-effort запись ``operator``/``system`` сообщений в историю ``ai-runner``."""
+    """Best-effort запись ``user``/``operator``/``system`` сообщений в историю ``ai-runner``."""
+
+    async def save_user(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        correlation_id: str | None = None,
+    ) -> bool: ...
 
     async def save_operator(
         self,

@@ -111,7 +111,7 @@ class AiRunnerClient:
         content: str,
         correlation_id: str | None = None,
     ) -> SessionMessageResponse:
-        """Дописывает реплику оператора или служебное событие в историю сессии."""
+        """Дописывает реплику пользователя/оператора или служебное событие в историю сессии."""
         payload: dict[str, Any] = {
             "role": role,
             "content": content,

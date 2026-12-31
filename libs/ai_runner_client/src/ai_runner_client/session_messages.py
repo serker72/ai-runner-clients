@@ -67,6 +67,16 @@ class SessionMessageRecorder:
         self._core = core
         self._service_code = service_code
 
+    async def save_user(
+        self,
+        session_id: str,
+        content: str,
+        *,
+        correlation_id: str | None = None,
+    ) -> bool:
+        """Сохраняет реплику пользователя, отправленную в обход запуска агента."""
+        return await self._save(session_id, "user", content, correlation_id)
+
     async def save_operator(
         self,
         session_id: str,

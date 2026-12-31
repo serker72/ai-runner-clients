@@ -48,6 +48,32 @@ def _user_context(message: Message) -> UserContext | None:
 
 TICKET_ESCALATION_RE = re.compile(r"Тикет #(\d+)")
 
+#: Краткие пометки вложений для сообщений без текста (нужны для непустого ``content``).
+ATTACHMENT_LABELS: tuple[tuple[str, str], ...] = (
+    ("photo", "[Фото]"),
+    ("document", "[Файл]"),
+    ("voice", "[Голосовое сообщение]"),
+    ("audio", "[Аудио]"),
+    ("video_note", "[Видеосообщение]"),
+    ("video", "[Видео]"),
+    ("sticker", "[Стикер]"),
+    ("animation", "[GIF]"),
+    ("location", "[Геолокация]"),
+    ("contact", "[Контакт]"),
+)
+
+
+def extract_message_content(message: Message) -> str | None:
+    """Текст сообщения для обработки: ``text``, ``caption`` или пометка типа вложения."""
+    if message.text and message.text.strip():
+        return message.text
+    if message.caption and message.caption.strip():
+        return message.caption
+    for field_name, label in ATTACHMENT_LABELS:
+        if getattr(message, field_name, None) is not None:
+            return label
+    return None
+
 
 def extract_ticket_escalation_id(message: Message | None) -> int | None:
     """Номер тикета ``Тикет #N`` из текста или подписи сообщения (реплай оператора)."""
@@ -163,13 +189,14 @@ def build_router(
         )
         await callback.answer("Диалог возвращён ассистенту" if released else "Ожидание оператора уже завершено")
 
-    @router.message(F.text, F.chat.type == ChatType.PRIVATE)
-    async def handle_text(message: Message) -> None:
-        if message.text is None:
+    @router.message(F.chat.type == ChatType.PRIVATE)
+    async def handle_user_message(message: Message) -> None:
+        content = extract_message_content(message)
+        if content is None:
             return
         ctx = _user_context(message)
         if ctx is not None:
-            await user_handlers.on_message(ctx, message.text)
+            await user_handlers.on_message(ctx, content)
 
     return router
 
@@ -255,6 +282,7 @@ async def run() -> None:
         releaser=releaser,
         timer=timeout_broker,
         timeout_minutes=_timeout_minutes,
+        messages=messages,
     )
     operator_handlers = OperatorHandlers(
         config_manager=config_manager,
