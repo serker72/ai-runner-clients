@@ -398,7 +398,12 @@
       return;
     }
     if (frame.type === "escalation_state") {
-      setEscalated(Boolean(frame.is_escalated));
+      var nextEscalated = Boolean(frame.is_escalated);
+      if (nextEscalated) {
+        clearScenarioMenu();
+        setScenarioInput(null);
+      }
+      setEscalated(nextEscalated);
       return;
     }
     if (frame.type === "notice") {

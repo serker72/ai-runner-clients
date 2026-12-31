@@ -20,11 +20,12 @@ from ai_runner_client.scenario_engine import (
     EscalateAction,
     ScenarioEngine,
     ScenarioStepResult,
-    build_escalation_prompt,
     filter_menu_buttons,
+    format_escalation_summary,
 )
 from ai_runner_client.scenarios import CachedAgentScenario, InputNode, MenuNode
-from ai_runner_client.session_messages import escalation_correlation_id
+from ai_runner_client.schemas import EscalationEvent
+from ai_runner_client.session_messages import ESCALATION_EVENT_TEXT, escalation_correlation_id
 from web_chat_widget.bridges.base import OperatorBridge
 from web_chat_widget.connection_manager import ConnectionManager
 from web_chat_widget.payloads import (
@@ -558,11 +559,14 @@ async def _escalate_from_scenario(
 ) -> None:
     """Инициация эскалации из терминального действия сценария.
 
-    В ``ai-runner`` пока нет отдельного HTTP-эндпоинта создания эскалации от
-    клиента, поэтому причина/срочность/поля передаются в штатный ``run_agent``,
-    а перевод сессии в ``ESCALATED`` выполняет ветка ``RunResponse.escalated``.
+    Эскалация создаётся прямым вызовом ``POST /api/v1/sessions/{session_id}/escalate``;
+    ``run_agent`` при этом не используется. Локальная сессия переводится в
+    ``ESCALATED`` с полученным ``escalation_id``, а повторный ``EscalationEvent``
+    из RabbitMQ отбрасывается по ``last_escalation_id``.
     """
     config = services.current_config()
+    if session.scenario_state is not None:
+        await services.repository.set_scenario_state(session.session_id, None)
     agent_id = session.agent_id if session.agent_id is not None else config.default_agent_id
     if agent_id is None:
         logger.error(
@@ -574,44 +578,37 @@ async def _escalate_from_scenario(
             notice_payload(config.error_fallback_message, level="error"),
         )
         return
-    prompt = build_escalation_prompt(action)
-    client_context: dict[str, Any] = {
-        "channel": "web",
-        "service_code": services.service_code,
-        "page_url": session.page_url,
-        "full_name": session.visitor_name,
-    }
+    summary = format_escalation_summary(action)
     try:
-        response = await services.ai_runner.run_agent(
-            agent_id,
-            prompt,
+        response = await services.ai_runner.escalate_session(
             session.session_id,
-            client_context=client_context,
+            agent_id=agent_id,
+            reason=action.reason,
+            urgency=action.urgency,
+            summary=summary,
         )
     except httpx.HTTPError:
         logger.exception(
-            "ai-runner scenario escalation run failed",
-            extra={"session_id": session.session_id, "service_code": services.service_code},
+            "ai-runner scenario escalation failed",
+            extra={
+                "session_id": session.session_id,
+                "agent_id": agent_id,
+                "service_code": services.service_code,
+            },
         )
         await services.connections.send(
             session.session_id,
             notice_payload(config.error_fallback_message, level="error"),
         )
         return
-    if response.output:
-        saved = await services.repository.add_message(
-            session.session_id,
-            role="assistant",
-            content=response.output,
-        )
-        await services.connections.send(session.session_id, message_payload(saved))
-    if response.escalated:
-        await services.repository.set_escalated(session.session_id, is_escalated=True)
+
+    if response.already_escalated and session.is_escalated and session.last_escalation_id == response.escalation_id:
         logger.info(
-            "session escalated by scenario",
+            "duplicate scenario escalation ignored",
             extra={
                 "session_id": session.session_id,
-                "agent": response.agent,
+                "agent_id": agent_id,
+                "escalation_id": response.escalation_id,
                 "service_code": services.service_code,
             },
         )
@@ -621,13 +618,60 @@ async def _escalate_from_scenario(
         )
         await services.connections.send(session.session_id, escalation_state_payload(True))
         return
-    # TODO(ai-runners): заменить на POST /api/v1/sessions/{session_id}/escalate,
-    # когда ядро предоставит HTTP-метод создания эскалации от клиента.
-    logger.warning(
-        "scenario escalation fallback did not escalate session in ai-runner",
-        extra={"session_id": session.session_id, "service_code": services.service_code},
+
+    event = EscalationEvent(
+        escalation_id=response.escalation_id,
+        session_id=session.session_id,
+        service_code=services.service_code,
+        agent_name=config.default_agent,
+        urgency=response.urgency,
+        reason=response.reason,
+        summary=response.summary or None,
+        client_context={
+            "channel": "web",
+            "service_code": services.service_code,
+            "page_url": session.page_url,
+            "full_name": session.visitor_name,
+        },
+        escalated_at=response.created_at,
     )
-    await services.connections.send(session.session_id, notice_payload(config.error_fallback_message, level="error"))
+    if session.is_escalated and session.external_thread_id is not None:
+        thread_id: str | None = session.external_thread_id
+    else:
+        thread_id = await services.bridge.open_ticket(event)
+    expires_at = await services.repository.mark_escalated(
+        session.session_id,
+        bridge_type=session.bridge_type or services.bridge.bridge_type,
+        external_thread_id=thread_id,
+        escalation_id=response.escalation_id,
+        timeout_minutes=services.timeout_minutes(),
+    )
+    if expires_at is not None and services.timer is not None:
+        await services.timer.schedule(
+            session_id=session.session_id,
+            escalation_id=response.escalation_id,
+            expected_expires_at=expires_at,
+        )
+    if services.messages is not None:
+        await services.messages.save_system(
+            session.session_id,
+            ESCALATION_EVENT_TEXT,
+            correlation_id=escalation_correlation_id(response.escalation_id),
+        )
+    logger.info(
+        "session escalated by scenario",
+        extra={
+            "session_id": session.session_id,
+            "agent_id": agent_id,
+            "escalation_id": response.escalation_id,
+            "service_code": services.service_code,
+        },
+    )
+    await services.connections.send(
+        session.session_id,
+        notice_payload(config.escalation_user_notice, level="info"),
+    )
+    await services.connections.send(session.session_id, escalation_state_payload(True))
 
 
 async def _send_history(

@@ -32,7 +32,7 @@ from starlette.websockets import WebSocketDisconnect, WebSocketState
 from ai_runner_client.escalation_release import EscalationReleaseOutcome
 from ai_runner_client.escalation_timeout import EscalationTimeoutMessage, TimeoutSessionState
 from ai_runner_client.scenarios import AgentScenarioDefinition, CachedAgentScenario
-from ai_runner_client.schemas import EscalationEvent, RunResponse, SessionStatusResponse
+from ai_runner_client.schemas import EscalateSessionResponse, EscalationEvent, RunResponse, SessionStatusResponse
 from ai_runner_client.session_messages import ESCALATION_EVENT_TEXT, SessionMessageRecorder, release_event_text
 from web_chat_widget.bridges import (
     NoOpBridge,
@@ -321,8 +321,11 @@ class FakeAgentRunner:
         )
         self.run_calls: list[dict[str, Any]] = []
         self.release_calls: list[str] = []
+        self.escalate_calls: list[dict[str, Any]] = []
         self.raise_on_run: httpx.HTTPError | None = None
         self.raise_on_release: httpx.HTTPError | None = None
+        self.raise_on_escalate: httpx.HTTPError | None = None
+        self.escalate_response: EscalateSessionResponse | None = None
 
     async def run_agent(
         self,
@@ -348,6 +351,39 @@ class FakeAgentRunner:
             raise self.raise_on_release
         self.release_calls.append(session_id)
         return SessionStatusResponse(session_id=session_id, status="released")
+
+    async def escalate_session(
+        self,
+        session_id: str,
+        *,
+        agent_id: int,
+        reason: str,
+        urgency: str = "normal",
+        summary: str = "",
+    ) -> EscalateSessionResponse:
+        if self.raise_on_escalate is not None:
+            raise self.raise_on_escalate
+        self.escalate_calls.append(
+            {
+                "session_id": session_id,
+                "agent_id": agent_id,
+                "reason": reason,
+                "urgency": urgency,
+                "summary": summary,
+            }
+        )
+        if self.escalate_response is not None:
+            return self.escalate_response
+        return EscalateSessionResponse(
+            escalation_id=88,
+            session_id=session_id,
+            agent_id=agent_id,
+            status="ESCALATED",
+            reason=reason,
+            urgency=urgency,
+            summary=summary,
+            created_at=NOW,
+        )
 
 
 class FakeOperatorBridge:
@@ -2734,7 +2770,7 @@ async def test_scenario_plain_message_routed_to_active_input() -> None:
     assert repository.contents() == ["+79991234567"]
 
 
-async def test_scenario_escalate_action_calls_runner_and_escalates() -> None:
+async def test_scenario_escalate_action_calls_escalate_session_and_escalates() -> None:
     definition = {
         "version": 1,
         "entry": "root",
@@ -2754,9 +2790,105 @@ async def test_scenario_escalate_action_calls_runner_and_escalates() -> None:
             }
         },
     }
-    ai_runner = FakeAgentRunner(
-        RunResponse(agent="Dental Support", output="Подключаю оператора", session_status="active", escalated=True)
+    services, repository, ai_runner = make_scenario_services(definition)
+    repository.add_session()
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID},
+        incoming=[{"type": "scenario_button", "step_seq": 1, "button_id": "op"}],
     )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert ai_runner.run_calls == []
+    assert ai_runner.escalate_calls == [
+        {
+            "session_id": SESSION_ID,
+            "agent_id": AGENT_ID,
+            "reason": "Нужна помощь",
+            "urgency": "high",
+            "summary": "",
+        }
+    ]
+    session = repository.sessions[SESSION_ID]
+    assert session.scenario_state is None
+    assert session.is_escalated is True
+    assert session.last_escalation_id == 88
+    assert len(services.bridge.opened) == 1  # type: ignore[attr-defined]
+    escalation_states = socket.payloads("escalation_state")
+    assert escalation_states[-1]["is_escalated"] is True
+    notices = socket.payloads("notice")
+    assert notices[-1]["content"] == make_config().escalation_user_notice
+
+
+async def test_scenario_escalate_action_passes_summary() -> None:
+    definition = {
+        "version": 1,
+        "entry": "ask_phone",
+        "nodes": {
+            "ask_phone": {
+                "type": "input",
+                "text": "Введите телефон",
+                "input_type": "phone",
+                "save_as": "client_phone",
+                "next": "confirm",
+            },
+            "confirm": {
+                "type": "message",
+                "text": "Готово",
+                "action": "escalate",
+                "reason": "Клиент {client_phone} просит оператора",
+                "urgency": "critical",
+            },
+        },
+    }
+    services, repository, ai_runner = make_scenario_services(definition)
+    repository.add_session()
+    socket = FakeWebSocket(
+        services=services,
+        headers={"origin": ALLOWED_ORIGIN},
+        query_params={"session_id": SESSION_ID},
+        incoming=[{"type": "scenario_input", "text": "+79991234567"}],
+    )
+
+    await chat(socket, session_id=SESSION_ID)
+
+    assert ai_runner.run_calls == []
+    assert ai_runner.escalate_calls == [
+        {
+            "session_id": SESSION_ID,
+            "agent_id": AGENT_ID,
+            "reason": "Клиент +79991234567 просит оператора",
+            "urgency": "critical",
+            "summary": "client_phone: +79991234567",
+        }
+    ]
+    assert repository.sessions[SESSION_ID].is_escalated is True
+
+
+async def test_scenario_escalate_action_error_is_safe() -> None:
+    definition = {
+        "version": 1,
+        "entry": "root",
+        "nodes": {
+            "root": {
+                "type": "menu",
+                "text": "Меню",
+                "buttons": [
+                    {
+                        "id": "op",
+                        "text": "Оператор",
+                        "action": "escalate",
+                        "reason": "Нужна помощь",
+                        "urgency": "high",
+                    }
+                ],
+            }
+        },
+    }
+    ai_runner = FakeAgentRunner()
+    ai_runner.raise_on_escalate = httpx.ConnectError("ai-runner is down")
     services, repository, ai_runner = make_scenario_services(definition, ai_runner=ai_runner)
     repository.add_session()
     socket = FakeWebSocket(
@@ -2768,11 +2900,13 @@ async def test_scenario_escalate_action_calls_runner_and_escalates() -> None:
 
     await chat(socket, session_id=SESSION_ID)
 
-    assert len(ai_runner.run_calls) == 1
-    prompt = ai_runner.run_calls[0]["prompt"]
-    assert "Нужна помощь" in prompt
-    assert "high" in prompt
-    assert repository.sessions[SESSION_ID].scenario_state is None
-    assert repository.sessions[SESSION_ID].is_escalated is True
-    escalation_states = socket.payloads("escalation_state")
-    assert escalation_states[-1]["is_escalated"] is True
+    assert ai_runner.run_calls == []
+    assert ai_runner.escalate_calls == []
+    session = repository.sessions[SESSION_ID]
+    assert session.is_escalated is False
+    assert session.scenario_state is None
+    notices = socket.payloads("notice")
+    assert [(notice["content"], notice["level"]) for notice in notices] == [
+        (make_config().error_fallback_message, "error")
+    ]
+    assert socket.payloads("escalation_state") == []

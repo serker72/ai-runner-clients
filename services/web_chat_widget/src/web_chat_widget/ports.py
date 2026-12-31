@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Protocol, TypeVar
 
 from ai_runner_client.scenarios import CachedAgentScenario
-from ai_runner_client.schemas import RunResponse, SessionStatusResponse
+from ai_runner_client.schemas import EscalateSessionResponse, RunResponse, SessionStatusResponse
 
 T_co = TypeVar("T_co", covariant=True)
 
@@ -38,6 +38,16 @@ class AgentRunner(Protocol):
     ) -> RunResponse: ...
 
     async def release_session(self, session_id: str) -> SessionStatusResponse: ...
+
+    async def escalate_session(
+        self,
+        session_id: str,
+        *,
+        agent_id: int,
+        reason: str,
+        urgency: str = "normal",
+        summary: str = "",
+    ) -> EscalateSessionResponse: ...
 
 
 class SessionMessages(Protocol):
