@@ -882,3 +882,183 @@ async def get_agent_scenario(
 - Тест связки `DynamicConfigManager` → `_notify_reloaded` → `DynamicScenarioManager.sync_agents` и тест RabbitMQ-консьюмера на `agent.scenario_updated` (включая битый payload).
 - Прогнать `make lint` (`ruff check`, `ruff format --check`, `mypy`) и `make test`.
 - В итоговом отчёте указать: подтверждение совпадения routing key с `ai-runners`, как `tg_universal_bot` извлекает `agent_id` для `sync_agents` и статус интеграции в `web_chat_widget`.
+
+---
+
+## Шаг 17. Исполнение и рендеринг единых YAML-сценариев (`menu`, `input`, `message` и fallback для `builtin_flow`) — **Выполнена**
+
+Цель: реализовать исполнение и рендеринг единых YAML-сценариев поверх уже готового `DynamicScenarioManager` в `ai-runner-clients`:
+1) общий канало-независимый движок `ScenarioEngine` в SDK;
+2) интеграцию и рендерер в `tg_universal_bot`;
+3) интеграцию (бэкенд + фронтенд) в `web_chat_widget`.
+
+Принципиальные ограничения:
+- Агенты без активного сценария (`scenario_manager.get(agent_id) is None`) работают на 100% как раньше (полная обратная совместимость).
+- Во время активной эскалации (`ESCALATED`) сценарий НЕ перехватывает сообщения пользователя — они по-прежнему идут оператору.
+- При кликах и сообщениях пользователя сетевые запросы за сценарием не выполняются — чтение идёт синхронно из `scenario_manager.get(agent_id)`.
+- Не выдумывать несуществующие HTTP-эндпоинты в `ai-runners`: сначала проверить, что уже есть в `AiRunnerClient`.
+
+### 17.1. Разведка репозитория
+Перед началом реализации проверить:
+1. Модели сценариев и `DynamicScenarioManager` в общем SDK (точные имена классов `AgentScenarioDefinition`, `MenuNode`, `InputNode`, `MessageNode`, `BuiltinFlowNode`, `CachedAgentScenario`).
+2. `tg_universal_bot`:
+   - как хранится состояние сессии (`SessionRepository` / Redis / SQLite / память) и как устроен выбор агента, `/start`, `UserHandlers`, `ports.py`, `formatting.py`, `send_html_with_fallback`;
+   - как реализована эскалация со стороны бота и есть ли в `AiRunnerClient` метод клиентской эскалации (или эскалация сейчас создаётся только при ответе `ai-runners` на запуск агента).
+3. `web_chat_widget`:
+   - структуру бэкенда (FastAPI-роуты, хранение сессий, WebSocket/HTTP-транспорт) и фронтенда (JS/TS, шаблоны, стили, сборка, существующие тесты).
+4. Зависимости проекта (есть ли `phonenumbers` / `phonenumberslite` в `ai-runner-clients`).
+
+### 17.2. Канало-независимый движок `ScenarioEngine` в общем SDK
+Создать чистый модуль (например, `scenario_engine.py`) без зависимостей от `aiogram`, `FastAPI` и БД.
+1. **Состояние выполнения `ScenarioState` (Pydantic-модель, легко сериализуемая в JSON для Redis/SQLite/памяти):**
+   - `agent_id: int`
+   - `scenario_hash: str`
+   - `current_node_id: str`
+   - `variables: dict[str, str] = Field(default_factory=dict)`
+   - `step_seq: int = 0` (инкрементируется на каждом переходе; нужен для защиты от повторных/устаревших кликов по старым кнопкам).
+2. **Шаги рендеринга (выход движка `ScenarioStepResult`):**
+   - `state: ScenarioState | None` (`None`, если сценарий завершился или передал управление в AI-чат / эскалацию);
+   - `steps: list[RenderStep]`, где `RenderStep` (discriminated union):
+     - `ShowMessageStep(kind="message", text: str, channels: ...)`
+     - `ShowMenuStep(kind="menu", node_id: str, step_seq: int, text: str, buttons: list[RenderedButton], channels: ...)`
+     - `AskInputStep(kind="input", node_id: str, step_seq: int, text: str, input_type: InputType, required: bool, can_cancel: bool, channels: ...)`
+     - `InputErrorStep(kind="input_error", text: str)` (оставляет `current_node_id` прежним)
+   - `terminal_action: TerminalAction | None`:
+     - `StartAiChatAction(kind="start_ai_chat", variables: dict[str, str])`
+     - `EscalateAction(kind="escalate", reason: str, urgency: str, variables: dict[str, str])`
+3. **Методы `ScenarioEngine`:**
+   - `start(cached: CachedAgentScenario, *, channel: ChannelType, supported_flows: set[str] | None = None) -> ScenarioStepResult`
+   - `on_button_click(cached: CachedAgentScenario, state: ScenarioState, button_id: str, *, channel: ChannelType, supported_flows: set[str] | None = None) -> ScenarioStepResult`
+   - `on_input(cached: CachedAgentScenario, state: ScenarioState, value: str, *, channel: ChannelType, supported_flows: set[str] | None = None) -> ScenarioStepResult`
+   - `on_cancel(cached: CachedAgentScenario, state: ScenarioState, *, channel: ChannelType, supported_flows: set[str] | None = None) -> ScenarioStepResult`
+4. **Правила исполнения узлов (общие для всех каналов):**
+   - **Фильтрация видимости кнопок:** для `MenuNode` оставлять только кнопки, подходящие под `channel` с учётом `only_channels` и `exclude_channels`. Если после фильтрации в `MenuNode` не осталось ни одной кнопки (краевой случай) — логировать `WARNING`, завершать сценарий и возвращать `StartAiChatAction`.
+   - **Безопасная подстановка переменных (`{var_name}`):** в полях `text` (узлов `menu`/`input`/`message`) и `reason` (для `escalate`) подставлять собранные значения `state.variables` через regex `r"\{([a-z][a-z0-9_]{0,63})\}"` (НЕ через `str.format`, чтобы исключить `KeyError` и инъекцию атрибутов). Неизвестные плейсхолдеры оставлять без падения.
+   - **Цепочки `MessageNode` и защита от циклов:** если узел `message` имеет `next`, движок добавляет `ShowMessageStep` в `steps` и сразу переходит к следующему узлу в рамках одного вызова (с лимитом `MAX_CHAIN_HOPS = 10`; при превышении — `WARNING`, прерывание цепочки и переход в `StartAiChatAction`).
+   - **Завершение `MessageNode`:**
+     - `action == "start_ai_chat"` → `state=None`, `terminal_action=StartAiChatAction`;
+     - `action == "escalate"` → `state=None`, `terminal_action=EscalateAction(reason=..., urgency=node.urgency or "normal", variables=...)`;
+     - `action == "none"` и `next is None` → `state=None`, `terminal_action=StartAiChatAction` (пользователь не застревает в тупике).
+   - **Валидация `InputNode`:**
+     - обрезать внешние пробелы; если `required=True` и значение пустое → `InputErrorStep` (использовать `node.error_text` или понятный дефолт под `input_type`);
+     - `phone`: валидация через `phonenumbers` (если уже есть в зависимостях) либо аккуратная проверка (10–15 цифр после очистки `+`, пробелов, скобок, дефисов; нормализация `8XXXXXXXXXX` → `+7XXXXXXXXXX` при 11 цифрах);
+     - `email`: базовая проверка формата `local@domain.tld`;
+     - `date`: разбор распространённых форматов (`YYYY-MM-DD`, `DD.MM.YYYY`);
+     - `number`: проверка, что это число (`int`/`float`, с поддержкой запятой как разделителя);
+     - если задан `validation_regex` — дополнительная проверка `re.fullmatch` / `re.search` (зафиксировать выбор в тестах и докстринге).
+     - При успехе сохранить значение в `state.variables[node.save_as]` и перейти в `node.next`.
+     - В `on_cancel`: если у `InputNode` задан `cancel_next` — перейти в `cancel_next`; иначе проигнорировать или вернуть `InputErrorStep`.
+   - **Обработка `BuiltinFlowNode` (graceful degradation):**
+     - если `node.flow` нет в `supported_flows` (на этом этапе `supported_flows` пуст для обоих каналов) — логировать `WARNING` и применять `node.unsupported_fallback`:
+       - `"start_ai_chat"` → `state=None`, `StartAiChatAction`;
+       - `"escalate"` → `state=None`, `EscalateAction`;
+       - `"skip"` → переход на `node.on_cancel`.
+   - **Обновление сценария на лету (`scenario_hash` изменился):**
+     - если `state.current_node_id` отсутствует в обновлённом `cached.scenario.nodes` — сбросить состояние и стартовать заново с `entry` (либо перевести в AI-чат, если `cached is None`), без исключений.
+
+### 17.3. Интеграция и рендерер в `tg_universal_bot`
+Сохранять текущую чистую архитектуру (`ports.py` / Telegram-адаптер / `handlers/` / `formatting.py`, без импорта `aiogram` внутрь `handlers/`):
+1. **Хранение `ScenarioState`:**
+   - Сохранять `ScenarioState | None` в существующем `SessionRepository` (в привязке к сессии/чату, тем же способом, что и текущие поля сессии — Redis/SQLite/in-memory). При смене агента или сбросе сессии сбрасывать `ScenarioState`.
+2. **Расширение `ports.py` и Telegram-адаптера (минимальные нейтральные DTO для клавиатур):**
+   - Добавить нейтральные DTO (без `aiogram` в `ports.py`), например `InlineButtonSpec(text, callback_data=None, url=None, web_app_url=None)`, `ReplyButtonSpec(text, request_contact=False)` и метод(ы) отправки сообщения с клавиатурой / удаления reply-клавиатуры (`remove_reply_keyboard=True`) + `answer_callback_query(callback_id, text=None)`.
+   - Для текста использовать безопасное экранирование (`escape_html`) и `send_html_with_fallback`.
+3. **Рендеринг узлов в Telegram:**
+   - `ShowMessageStep`: отправка текста (если ранее была показана reply-клавиатура и далее не идёт reply-меню/input — отправить `ReplyKeyboardRemove`).
+   - `ShowMenuStep`:
+     - `channels.telegram.layout == "inline"` (по умолчанию): группировать кнопки по `channels.telegram.columns` (1..8).
+     - для `action == "open_url"`: если `channels.telegram.open_as == "web_app"` → `WebAppInfo(url=...)`, иначе обычная URL-кнопка `url=...`;
+     - для остальных кнопок (`next`, `start_ai_chat`, `escalate`): **защита от лимита 64 байт `callback_data`** — использовать короткий формат `sc:{step_seq}:{btn_index}` (индекс в отфильтрованном списке кнопок текущего `MenuNode`). Это гарантированно укладывается в ~15 байт при любых длинах `node_id`/`button_id` и автоматически отсекает клики по устаревшим меню (`step_seq != state.step_seq` → `answer_callback_query("Меню обновилось, выберите актуальный вариант")`).
+     - `channels.telegram.layout == "reply"`: `ReplyKeyboardMarkup(resize_keyboard=True, one_time_keyboard=True)` с разбивкой по `columns`. (Кнопки `open_url` в reply-клавиатуре Telegram невозможны — если в reply-меню встретилась `open_url`, вывести ссылку текстом или переключить это меню на inline с `WARNING` в лог.)
+   - `AskInputStep`:
+     - если `input_type == "phone"` и `channels.telegram.offer_contact_button == True`: показать `ReplyKeyboardMarkup` с `KeyboardButton(text=contact_button_text or "Отправить номер телефона", request_contact=True)` (+ кнопка «Отмена», если `can_cancel=True`);
+     - иначе, если `can_cancel=True`: показать inline-кнопку «Отмена» (`callback_data=f"sc_cancel:{step_seq}"`).
+   - `InputErrorStep`: отправить текст ошибки, сохранив текущую клавиатуру/ожидание ввода.
+4. **Маршрутизация в `main.py` и `UserHandlers`:**
+   - **Точки входа в сценарий:**
+     - `/start` (в single-режиме — сразу для агента по умолчанию; в multi-режиме — после выбора агента пользователем);
+     - новая команда `/menu` (в режиме не-`ESCALATED`): если у текущего агента есть активный сценарий — запускает его с `entry`; если нет — сообщает, что у ассистента нет меню, и оставляет в AI-чате.
+   - **Обработка `callback_query` с префиксом `sc:` / `sc_cancel:`:**
+     - всегда вызывать `answer_callback_query` (чтобы убрать спиннер в Telegram);
+     - если сессия в `ESCALATED` или `ScenarioState` отсутствует / `step_seq` не совпал — вежливое уведомление без изменения состояния;
+     - иначе восстановить `button_id` по `btn_index` из отфильтрованных кнопок текущего узла, вызвать `ScenarioEngine.on_button_click` (или `on_cancel`), сохранить новое `ScenarioState`, отрендерить `steps` и обработать `terminal_action`.
+   - **Обработка `message.contact` и `message.text`:**
+     - если сессия в `ESCALATED` → существующая ветка пересылки оператору (без изменений);
+     - если `ScenarioState` активен:
+       - текущий узел `InputNode`: при `message.contact` (для `phone`) брать `message.contact.phone_number`; при тексте «Отмена» (если `can_cancel`) вызывать `on_cancel`; иначе вызывать `on_input(text)`;
+       - текущий узел `MenuNode` с `layout == "reply"`: сопоставить текст кнопки с `button_id` и вызвать `on_button_click`; если текст не совпал ни с одной кнопкой — напомнить выбрать вариант с клавиатуры (или подсказать `/menu`);
+       - текущий узел `MenuNode` с `layout == "inline"`: если пользователь ввёл свободный текст вместо нажатия кнопки — вежливо напомнить выбрать пункт меню выше (или написать `/menu` для возврата), не ломая состояние.
+     - если `ScenarioState is None` → обычный AI-чат через `ai-runners` (без изменений).
+
+### 17.4. Интеграция и рендерер в `web_chat_widget`
+1. **Бэкенд `web_chat_widget`:**
+   - Хранить `ScenarioState | None` рядом с состоянием веб-сессии (в том же хранилище, которое уже использует `web_chat_widget`).
+   - При старте новой сессии / открытии виджета (или по явному эндпоинту/команде `reset_menu`): если у агента виджета есть активный сценарий в `scenario_manager` — запустить `ScenarioEngine.start(..., channel="web")` и вернуть клиенту структурированный UI-ответ:
+     ```json
+     {
+       "mode": "scenario",
+       "messages": [{"role": "assistant", "text": "..."}],
+       "menu": {
+         "step_seq": 1,
+         "layout": "chips",
+         "buttons": [
+           {"id": "book", "text": "Записаться", "kind": "action"},
+           {"id": "cabinet", "text": "Личный кабинет", "kind": "open_url", "url": "https://...", "target": "_blank"}
+         ]
+       },
+       "input": null,
+       "has_scenario": true
+     }
+     ```
+     (При `AskInputStep` возвращать `"input": {"step_seq": 2, "input_type": "phone", "required": true, "can_cancel": true}`, `"menu": null`; при переходе в AI-чат — `"mode": "ai_chat"`, `"menu": null`, `"input": null`.)
+   - Обработать действия от виджета (через новые тонкие роуты или расширение существующего протокола сообщений виджета — выбрать самый естественный для текущей архитектуры `web_chat_widget` вариант):
+     - клик по кнопке (`button_id`, `step_seq`) → `ScenarioEngine.on_button_click(..., channel="web")`;
+     - отправка ввода в режиме `input` → `ScenarioEngine.on_input(..., channel="web")`;
+     - отмена ввода → `ScenarioEngine.on_cancel(..., channel="web")`;
+     - возврат в главное меню (кнопка «Меню» в шапке/футере виджета, если `has_scenario=true` и сессия не `ESCALATED`) → `ScenarioEngine.start(...)`.
+   - Если сессия в `ESCALATED` или `ScenarioState is None` — существующее поведение виджета не меняется.
+2. **Фронтенд `web_chat_widget`:**
+   - Рендер меню по `menu.layout`:
+     - `"chips"` — компактные кнопки-чипсы под сообщением с переносом (`flex-wrap`);
+     - `"buttons"` — кнопки на ширину карточки / в сетке;
+     - `"list"` — вертикальный список пунктов.
+   - Кнопки `kind == "open_url"`: рендерить как `<a href="..." target="_blank|_self" rel="noopener noreferrer">` (проверять, что URL начинается с `http://` или `https://`).
+   - При клике по action-кнопке: сразу дизейблить группу кнопок (защита от двойного клика), добавлять текст выбранной кнопки как пузырь пользователя в ленту чата и отправлять запрос на бэкенд.
+   - Для `input`-шага: переключать `type` поля ввода (`phone` → `tel`, `email` → `email`, `date` → `date`, `number` → `number`, `text` → `text`), показывать кнопку «Отмена» при `can_cancel: true`, возвращать `type="text"` после завершения шага.
+   - Безопасность: все тексты сообщений и подписи кнопок вставлять строго через `textContent` (никакого сырого `innerHTML` для пользовательского/YAML-контента — защита от XSS).
+   - Если `has_scenario == true` и режим не `escalated`, показать аккуратную кнопку «Меню» для возврата в начало сценария.
+
+### 17.5. Обработка терминальных действий (`start_ai_chat` и `escalate`)
+- **`StartAiChatAction`:**
+  - Сбросить `ScenarioState = None` (в Telegram — убрать reply-клавиатуру, если была).
+  - Если перед `StartAiChatAction` в `steps` уже было `ShowMessageStep` — просто вывести его; если `steps` пустой (клик прямо по кнопке «Задать вопрос ассистенту») — отправить короткое приглашение вроде «Задайте ваш вопрос, я постараюсь помочь.».
+- **`EscalateAction`:**
+  - Сформировать сводку `summary` из `action.variables` (например, `client_phone: +79991234567`, если были собраны поля в `input`-шагах) и передать `action.reason`, `action.urgency` и `summary`.
+  - Проверить на шаге 17.1, как именно сейчас инициируется эскалация в `tg_universal_bot` и `web_chat_widget`:
+    - если в `AiRunnerClient` / `ai-runners` уже есть HTTP-метод для создания эскалации от клиента — вызвать его и запустить стандартный перевод сессии в `ESCALATED` (создание тикета в чате операторов / смена статуса);
+    - если прямого HTTP-эндпоинта создания эскалации в `ai-runners` пока нет — **не выдумывать несуществующий URL**: сделать явный адаптер/порт для `EscalateAction`, в котором либо используется существующий локальный путь эскалации (если он самодостаточен), либо (если без записи в `ai-runners` тикет невозможен) явно зафиксировать это в коде (`TODO` + безопасный fallback с передачей сформированного запроса/причины в агента или уведомлением) и подробно описать в итоговом отчёте, какой минимальный эндпоинт нужен в `ai-runners`.
+
+### 17.6. Тесты и проверки
+1. **Unit-тесты `ScenarioEngine` (SDK):**
+   - `start` на `menu`, `input`, `message` (включая цепочку `message -> message -> menu` и защиту от бесконечного цикла > 10 переходов);
+   - фильтрация `only_channels` и `exclude_channels` отдельно для `"telegram"` и `"web"` (плюс краевой случай, когда все кнопки отфильтрованы);
+   - переходы `menu -> input -> message -> escalate` с подстановкой `{save_as}` в `text` и `reason` (и защита от неизвестного плейсхолдера `{missing}` / `{0.__class__}`);
+   - валидация всех `input_type` (`text`, `phone`, `email`, `date`, `number`), `required=True/False`, `validation_regex`, `error_text`, `cancel_next`;
+   - `builtin_flow` при пустом `supported_flows` для всех 3 режимов `unsupported_fallback` (`start_ai_chat`, `escalate`, `skip`);
+   - горячее обновление сценария с исчезнувшим `current_node_id` (graceful перезапуск с `entry`, без падения).
+2. **Unit-тесты `tg_universal_bot`:**
+   - `/start` и `/menu` при наличии и отсутствии сценария (обратная совместимость агентов без сценария);
+   - рендеринг inline-меню (разбивка по `columns`, `open_url` как `url` и как `web_app`, длина `callback_data` <= 64 байт даже при длинных `node_id`/`button_id`);
+   - защита от устаревшего `callback_data` (`step_seq` не совпал) и обязательный вызов `answer_callback_query`;
+   - рендеринг reply-меню и выбор пункта текстом;
+   - `input[phone]` с `offer_contact_button=True`, приём `message.contact.phone_number` и снятие reply-клавиатуры;
+   - `ESCALATED` сессия игнорирует сценарий и пересылает сообщения оператору;
+   - переход по `start_ai_chat` очищает `ScenarioState` и передаёт следующее сообщение в `ai-runners`.
+3. **Тесты `web_chat_widget`:**
+   - бэкенд-тесты жизненного цикла сценария (`init/start`, `button_click`, `input` с ошибкой и успехом, `cancel`, `start_ai_chat`, возврат в меню, отсутствие сценария, `ESCALATED`);
+   - если в `web_chat_widget` настроены фронтенд-тесты/линтер — обновить и прогнать их тоже.
+4. Прогнать `make lint` (`ruff check`, `ruff format --check`, `mypy`) и `make test`.
+5. В итоговом отчёте указать:
+   - где хранится `ScenarioState` в `tg_universal_bot` и `web_chat_widget`;
+   - как реализован `EscalateAction` (достаточно ли текущих эндпоинтов `ai-runners` или нужен отдельный `POST /api/v1/sessions/{session_id}/escalate`);
+   - как вручную проверить оба канала на тестовом YAML-сценарии.
